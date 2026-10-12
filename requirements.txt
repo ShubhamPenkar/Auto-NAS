@@ -6,6 +6,9 @@ pandas>=2.0.0
 numpy>=1.24.0
 matplotlib>=3.7.0
 
+# Testing
+pytest>=7.0.0
+
 # Optional but recommended
 # xgboost>=1.7.0           # adds XGBoost to baseline comparison
 # imbalanced-learn>=0.11.0 # enables SMOTE for class imbalance

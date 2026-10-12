@@ -39,7 +39,7 @@ def _cap_outliers(X: np.ndarray, lower: np.ndarray = None, upper: np.ndarray = N
 
 
 def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classification',
-               use_smote: bool = False):
+               use_smote: bool = False, random_state: int = 42):
     """
     Full preprocessing pipeline (classification only) with zero data leakage.
 
@@ -48,6 +48,7 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
         target_col:   name of the column to predict
         problem_type: ignored — always treated as classification
         use_smote:    whether to apply SMOTE oversampling
+        random_state: random seed for splits and resampling (default: 42)
     Returns:
         X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names
     """
@@ -100,11 +101,11 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
     # Split 1: Train (70%) vs Temp (30%) with stratification where possible
     try:
         X_train_df, X_temp_df, y_train, y_temp = train_test_split(
-            X_all_df, y_all, test_size=0.30, random_state=42, stratify=y_all
+            X_all_df, y_all, test_size=0.30, random_state=random_state, stratify=y_all
         )
     except ValueError:
         X_train_df, X_temp_df, y_train, y_temp = train_test_split(
-            X_all_df, y_all, test_size=0.30, random_state=42
+            X_all_df, y_all, test_size=0.30, random_state=random_state
         )
 
     # Split 2: Val (15%) vs Test (15%) - stratified where possible
@@ -116,11 +117,11 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
 
     try:
         X_val_df, X_test_df, y_val, y_test = train_test_split(
-            X_temp_df, y_temp, test_size=0.50, random_state=42, stratify=stratify_temp
+            X_temp_df, y_temp, test_size=0.50, random_state=random_state, stratify=stratify_temp
         )
     except ValueError:
         X_val_df, X_test_df, y_val, y_test = train_test_split(
-            X_temp_df, y_temp, test_size=0.50, random_state=42
+            X_temp_df, y_temp, test_size=0.50, random_state=random_state
         )
 
     # 4. Drop columns where more than 60% of values are missing in the training set
@@ -189,7 +190,7 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
     if use_smote:
         try:
             from imblearn.over_sampling import SMOTE
-            X_train, y_train = SMOTE(random_state=42).fit_resample(X_train, y_train)
+            X_train, y_train = SMOTE(random_state=random_state).fit_resample(X_train, y_train)
         except ImportError:
             print("[Preprocessor] imbalanced-learn not installed. Skipping SMOTE.")
         except Exception as e:

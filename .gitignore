@@ -54,3 +54,7 @@ coverage.xml
 # OS generated
 .DS_Store
 Thumbs.db
+
+# Model artifacts
+*.keras
+*.h5

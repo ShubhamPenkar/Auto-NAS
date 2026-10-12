@@ -21,7 +21,8 @@ import streamlit as st
 sys.path.append(os.path.dirname(__file__))
 
 from core.genetic_algorithm import (init_population, create_next_generation,
-                                     genome_to_label)
+                                     genome_to_label, set_seed, FitnessCache,
+                                     calculate_population_diversity)
 from core.model_builder      import compute_fitness, build_final_model
 from core.comparator         import (run_classification_baselines,
                                      evaluate_nas_model_classification)
@@ -232,6 +233,15 @@ with st.sidebar:
     top_k         = st.slider("Top-K Selection",   2,  10,  4)
     mutation_rate = st.slider("Mutation Rate",     0.1, 0.9, 0.25, 0.05)
     epochs        = st.slider("Epochs per Model",  5,  40, 20)
+    seed          = st.number_input(
+        "Random Seed",
+        min_value=0,
+        max_value=999999,
+        value=42,
+        step=1,
+        help="Controls pseudo-random generation across random, NumPy, and TensorFlow. "
+             "Exact numerical reproducibility may vary depending on hardware and GPU operations."
+    )
 
     st.markdown("---")
     st.markdown("### 🔧 Advanced Options")
@@ -283,10 +293,13 @@ with st.expander("📋 Dataset Preview", expanded=False):
 if run_button:
 
     # ── STEP 1: Preprocess ────────────────────────────────────────────────────
+    set_seed(seed)
+    fitness_cache = FitnessCache()
+
     with st.spinner("⚙️ Preprocessing dataset..."):
         try:
             X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names = \
-                preprocess(df, target_col, 'classification', use_smote=use_smote)
+                preprocess(df, target_col, 'classification', use_smote=use_smote, random_state=seed)
         except Exception as e:
             st.error(f"Preprocessing failed: {e}")
             st.stop()
@@ -320,6 +333,8 @@ if run_button:
     for gen in range(1, generations + 1):
         scored_population = []
         gen_results       = []
+        unique_stats      = calculate_population_diversity(population)
+        gen_cache_hits    = 0
 
         for idx, genome in enumerate(population):
             label = genome_to_label(genome)
@@ -329,16 +344,26 @@ if run_button:
                 unsafe_allow_html=True
             )
 
-            fitness, num_params, _ = compute_fitness(
-                genome, X_train, y_train, X_val, y_val,
-                'classification', num_classes, epochs=epochs
-            )
+            cached_entry = fitness_cache.get(genome)
+            if cached_entry is not None:
+                fitness, num_params = cached_entry
+                was_cached = True
+                gen_cache_hits += 1
+            else:
+                fitness, num_params, _ = compute_fitness(
+                    genome, X_train, y_train, X_val, y_val,
+                    'classification', num_classes, epochs=epochs
+                )
+                fitness_cache.set(genome, fitness, num_params)
+                was_cached = False
+
             scored_population.append((genome, fitness))
             gen_results.append({
                 'genome':  genome,
                 'label':   label,
                 'fitness': fitness,
-                'params':  num_params
+                'params':  num_params,
+                'cached':  was_cached
             })
 
             if fitness > global_best_score:
@@ -350,9 +375,13 @@ if run_button:
         avg_g  = round(np.mean([r['fitness'] for r in gen_results]), 5)
 
         generation_stats.append({
-            'generation':   gen,
-            'best_fitness': best_g,
-            'avg_fitness':  avg_g
+            'generation':       gen,
+            'best_fitness':     best_g,
+            'avg_fitness':      avg_g,
+            'unique_genomes':   unique_stats['unique_count'],
+            'diversity_ratio':  unique_stats['diversity_ratio'],
+            'cache_hits':       gen_cache_hits,
+            'total_cache_hits': fitness_cache.hits
         })
 
         with gen_container:
@@ -363,19 +392,23 @@ if run_button:
             for rank, r in enumerate(gen_results):
                 medal = "🥇" if rank == 0 else "🥈" if rank == 1 else "🥉" if rank == 2 else f"#{rank+1}"
                 bar_w = int((r['fitness'] / max(global_best_score, 0.01)) * 100)
+                cached_badge = ' &nbsp;<span style="color:#00ff88;font-size:0.75rem;font-weight:700">⚡ CACHED</span>' if r.get('cached') else ''
                 st.markdown(f"""<div class="genome-card">
-                {medal} &nbsp; <b>{r['label']}</b><br>
+                {medal} &nbsp; <b>{r['label']}</b>{cached_badge}<br>
                 Fitness: <span style="color:{ACCENT}"><b>{r['fitness']:.5f}</b></span>
                 &nbsp;|&nbsp; Params: <span style="color:#e05c3a">{r['params']:,}</span>
                 <div style="height:4px;background:{BAR_BG};border-radius:2px;margin-top:6px">
                 <div style="height:4px;width:{bar_w}%;background:linear-gradient(90deg,{ACCENT},{ACCENT2});border-radius:2px"></div>
                 </div></div>""", unsafe_allow_html=True)
 
+            cached_msg = f"&nbsp;|&nbsp; ⚡ Cache saved: <b>{gen_cache_hits}</b> evaluations" if gen_cache_hits > 0 else ""
             st.markdown(f"""<div class="best-card">
             🏆 <b>Best this gen:</b>
             <span style="color:{ACCENT}"><b>{genome_to_label(gen_results[0]['genome'])}</b></span><br>
             Fitness: <span style="color:{ACCENT2}"><b>{best_g:.5f}</b></span>
-            &nbsp;|&nbsp; Population avg: <b>{avg_g:.5f}</b>
+            &nbsp;|&nbsp; Population avg: <b>{avg_g:.5f}</b><br>
+            <small style="color:{LABEL_C}">Diversity: <b>{unique_stats['unique_count']}/{len(population)}</b> unique ({unique_stats['diversity_ratio']*100:.0f}%)
+            {cached_msg}</small>
             </div>""", unsafe_allow_html=True)
 
         chart_container.pyplot(plot_fitness_over_generations(generation_stats, theme=theme))
@@ -572,7 +605,8 @@ if run_button:
 
     s1, s2, s3, s4 = st.columns(4)
     s1.metric("Generations",         generations)
-    s2.metric("Total Models Trained", generations * pop_size + len(ok_baselines) + 1)
+    models_trained = (generations * pop_size - fitness_cache.hits) + len(ok_baselines) + 1
+    s2.metric("Models Trained",      f"{models_trained} ({fitness_cache.hits} cached)")
     s3.metric("Best Genome Layers",  str(global_best_genome['layers']))
     s4.metric("Fitness Improvement", f"{impro}%")
 
