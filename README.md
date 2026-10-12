@@ -15,10 +15,13 @@ auto_nas/
 │
 ├── core/
 │   ├── __init__.py
+│   ├── benchmark_runner.py        ← Fair benchmark runner (GA vs Random Search vs MLPs)
 │   ├── comparator.py              ← Classical ML baselines & evaluation
 │   ├── experiment_runner.py       ← Headless CLI experiment runner
+│   ├── fixed_baselines.py         ← Conventional predefined MLP baselines (Small, Med, Large)
 │   ├── genetic_algorithm.py       ← GA logic: search loop, selection, crossover, mutation, caching
-│   └── model_builder.py           ← Keras model builder + fitness function
+│   ├── model_builder.py           ← Keras model builder + fitness function
+│   └── random_search.py           ← Random architecture search baseline (matched budget)
 │
 ├── utils/
 │   ├── __init__.py
@@ -27,9 +30,10 @@ auto_nas/
 │   └── preprocessor.py            ← Data cleaning, encoding, scaling, splitting
 │
 ├── tests/
+│   ├── test_benchmark_runner.py   ← Fair benchmarking, budget matching, and test isolation
 │   ├── test_correctness.py        ← Leakage, split safety, and fitness consistency
-│   ├── test_ga_stability.py       ← Reproducibility, hashing, caching, and diversity
-│   └── test_experiment_runner.py  ← Headless runner CLI, artifacts, and integration
+│   ├── test_experiment_runner.py  ← Headless runner CLI, artifacts, and integration
+│   └── test_ga_stability.py       ← Reproducibility, hashing, caching, and diversity
 │
 ├── sample_dataset.csv             ← Demo dataset (employee promotion prediction)
 ├── requirements.txt               ← Python dependencies
@@ -65,7 +69,13 @@ Run full Auto-NAS experiments without starting a browser or UI server:
 python -m core.experiment_runner --data sample_dataset.csv --target promoted --seed 42 --population-size 10 --generations 5 --epochs 20 --output-dir experiments
 ```
 
-### 5. Launch the Streamlit Web Application (Interactive UI)
+### 5. Execute Fair Benchmarking (Terminal)
+Run a controlled, fair benchmark comparing Genetic NAS, Random Search, and Fixed MLPs:
+```bash
+python -m core.benchmark_runner --data sample_dataset.csv --target promoted --seed 42 --population-size 10 --generations 5 --epochs 20 --output-dir benchmarks
+```
+
+### 6. Launch the Streamlit Web Application (Interactive UI)
 ```bash
 streamlit run app.py
 ```
@@ -116,6 +126,66 @@ Each run folder contains:
   from tensorflow import keras
   model = keras.models.load_model("experiments/<run_id>/best_model.keras")
   ```
+
+---
+
+## ⚖️ Fair Benchmarking Framework (Phase 4)
+
+The Fair Benchmarking Framework (`core.benchmark_runner`) provides a controlled, empirical comparison across multiple architecture design strategies on identical data:
+1. **Genetic NAS** — Evolutionary architecture search with tournament selection, layer-by-layer crossover, hyperparameter mutation, and in-memory fitness caching.
+2. **Random Architecture Search** — Uniform random architecture sampling from the exact same search space without evolutionary operators, matched directly to Genetic NAS's unique-candidate evaluation budget ($N_{\text{unique}}$).
+3. **Predefined Fixed MLP Baselines** — Conventional architectures spanning depth and width, fixed a priori without test-set tuning:
+   - **Small (1 Layer)**: `Dense(64, relu) → BN → Dropout(0.1)`, Adam optimizer
+   - **Medium (2 Layers)**: `Dense(128) → Dense(64)`, ReLU, 0.2 dropout, Adam optimizer
+   - **Large (3 Layers)**: `Dense(256) → Dense(128) → Dense(64)`, ReLU, 0.2 dropout, Adam optimizer
+4. **Classical ML Baselines** *(Optional)* — Logistic Regression, Random Forest, Extra Trees, Gradient Boosting, SVM, KNN, Naive Bayes.
+
+### Fairness Guarantees & Protocol
+
+To eliminate experimental bias and methodological leaks:
+- **Shared Preprocessing & Split**: Data is split (70% train / 15% validation / 15% test) once per seed. Preprocessing transformations (imputation, encoding, outlier clipping, scaling) are fit strictly on the training partition and applied identically across all methods.
+- **Equal Unique Evaluation Budget**: Random Architecture Search evaluates the exact number of unique candidate architectures discovered by Genetic NAS. Cached duplicates are tracked transparently.
+- **Strict Test-Set Isolation**: The test split is held out and completely insulated from search decisions, candidate evaluation, and early stopping. Test evaluation occurs only once after all models are finalized.
+- **Identical Training Protocol**: Winning NAS and Random Search architectures, as well as the fixed MLPs, are trained using the exact same `build_final_model` pipeline with validation-monitored early stopping (`patience=10`) and learning rate reduction (`ReduceLROnPlateau`).
+- **Predefined Baseline Integrity**: Fixed MLPs are evaluated as reference points without search cost (reported as 1 candidate evaluation, 0 search time).
+- **Compute Limitation Disclosure**: Candidate-count equality does not imply identical wall-clock time or FLOPs. Wider/deeper networks naturally take longer to train. The framework records and reports wall-clock search time, final training time, inference time, and parameter counts transparently.
+
+### Benchmark CLI Usage
+
+```bash
+python -m core.benchmark_runner --data sample_dataset.csv --target promoted [OPTIONS]
+```
+
+#### CLI Arguments & Options
+
+| Option | Short | Description | Default |
+|---|---|---|---|
+| `--data` | `-d` | Path to dataset CSV file (**required**) | *None* |
+| `--target` | `-t` | Name of classification target column (**required**) | *None* |
+| `--seed` | `-s` | Random seed for shared split and reproducibility | `42` |
+| `--population-size` | `-p` | Population size per generation for Genetic NAS | `10` |
+| `--generations` | `-g` | Number of evolutionary generations for Genetic NAS | `5` |
+| `--top-k` | `-k` | Survivor parents selected in tournament selection | `4` |
+| `--mutation-rate` | `-m` | Mutation probability per offspring | `0.25` |
+| `--epochs` | `-e` | Training epochs per candidate during search | `20` |
+| `--final-epochs` | | Maximum training epochs for final model evaluation | `100` |
+| `--use-smote` | | Apply SMOTE oversampling (fit strictly on train) | `False` |
+| `--output-dir` | `-o` | Base directory for benchmark outputs | `benchmarks` |
+| `--skip-mlp` | | Skip predefined fixed MLP baselines | `False` |
+| `--skip-classical` | | Skip scikit-learn classical ML baselines | `False` |
+| `--run-id` | | Custom run ID prefix (collision-protected) | *Auto timestamp* |
+
+### Benchmark Outputs & Artifacts
+
+Each benchmark run creates a unique, non-colliding directory under `--output-dir` (e.g. `benchmarks/benchmark_20261012_230000_seed42/`):
+- `benchmark_summary.json` — Consolidated machine-readable report containing overall status (`COMPLETED`, `PARTIAL`, `FAILED`), execution metadata, fairness protocol disclosure, dataset split details, and per-method metrics (validation fitness, test accuracy, F1, ROC-AUC, parameters, search time, train time, prediction time, candidate counts, and cache hits).
+- `benchmark_summary.csv` — Tabular summary comparing all methods side-by-side with columns:
+  `method`, `category`, `name`, `status`, `val_fitness`, `test_accuracy`, `test_f1`, `test_roc_auc`, `num_parameters`, `unique_evaluations`, `total_evaluations`, `cache_hits`, `search_time_seconds`, `train_time_seconds`, `inference_time_seconds`, `total_time_seconds`, `architecture_summary`.
+- `benchmark.log` — Timestamped execution log covering preprocessing, GA generations, random search sampling, baseline training, and evaluation results.
+- Model Artifacts (saved locally inside the run folder, preserving the root `best_model.keras`):
+  - `ga_best_model.keras`
+  - `random_search_best_model.keras`
+  - `mlp_small_model.keras`, `mlp_medium_model.keras`, `mlp_large_model.keras`
 
 ---
 
