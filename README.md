@@ -21,6 +21,7 @@ auto_nas/
 │   ├── fixed_baselines.py         ← Conventional predefined MLP baselines (Small, Med, Large)
 │   ├── genetic_algorithm.py       ← GA logic: search loop, selection, crossover, mutation, caching
 │   ├── model_builder.py           ← Keras model builder + fitness function
+│   ├── multi_dataset_runner.py    ← Multi-dataset benchmark evaluation framework
 │   └── random_search.py           ← Random architecture search baseline (matched budget)
 │
 ├── utils/
@@ -33,7 +34,8 @@ auto_nas/
 │   ├── test_benchmark_runner.py   ← Fair benchmarking, budget matching, and test isolation
 │   ├── test_correctness.py        ← Leakage, split safety, and fitness consistency
 │   ├── test_experiment_runner.py  ← Headless runner CLI, artifacts, and integration
-│   └── test_ga_stability.py       ← Reproducibility, hashing, caching, and diversity
+│   ├── test_ga_stability.py       ← Reproducibility, hashing, caching, and diversity
+│   └── test_multi_dataset_runner.py ← Multi-dataset manifests, seed lists, failure isolation
 │
 ├── sample_dataset.csv             ← Demo dataset (employee promotion prediction)
 ├── requirements.txt               ← Python dependencies
@@ -75,7 +77,13 @@ Run a controlled, fair benchmark comparing Genetic NAS, Random Search, and Fixed
 python -m core.benchmark_runner --data sample_dataset.csv --target promoted --seed 42 --population-size 10 --generations 5 --epochs 20 --output-dir benchmarks
 ```
 
-### 6. Launch the Streamlit Web Application (Interactive UI)
+### 6. Execute Multi-Dataset Benchmarking (Phase 5)
+Run benchmarks across multiple local CSV datasets and random seeds in a single automated workflow:
+```bash
+python -m core.multi_dataset_runner --manifest benchmark_manifest.json --seeds 42 100 --population-size 10 --generations 5 --output-dir benchmarks
+```
+
+### 7. Launch the Streamlit Web Application (Interactive UI)
 ```bash
 streamlit run app.py
 ```
@@ -186,6 +194,123 @@ Each benchmark run creates a unique, non-colliding directory under `--output-dir
   - `ga_best_model.keras`
   - `random_search_best_model.keras`
   - `mlp_small_model.keras`, `mlp_medium_model.keras`, `mlp_large_model.keras`
+
+---
+
+## 🌐 Multi-Dataset Evaluation Framework (Phase 5)
+
+The Multi-Dataset Evaluation Framework (`core.multi_dataset_runner`) allows running reproducible, fair architecture search benchmarks across multiple tabular datasets and multiple random seeds in a single automated command.
+
+### Key Capabilities
+
+1. **JSON Manifest Specification**: Define an arbitrary number of local datasets with distinct target column names, optional shared seeds, and benchmark hyperparameters.
+2. **Failure Isolation**: An unexpected error or data issue in one dataset or seed is isolated and recorded as `FAILED` or `PARTIAL`, allowing independent runs to continue without aborting the entire batch.
+3. **Collision-Proof Directory Structure**: Every dataset and seed combination is assigned its own isolated subdirectory, preventing overwrites.
+4. **Machine-Readable Consolidated Outputs**: Outputs flat CSV comparisons and nested JSON summaries with aggregated mean and standard deviation metrics across datasets and seeds.
+
+### Manifest Configuration Format
+
+The framework accepts either an object format with global settings and seeds, or a plain list of dataset entries.
+
+#### Object Format (`benchmark_manifest.json`)
+```json
+{
+  "datasets": [
+    {
+      "name": "employee_promotions",
+      "path": "sample_dataset.csv",
+      "target": "promoted"
+    },
+    {
+      "name": "customer_churn",
+      "path": "data/churn.csv",
+      "target": "churn_label"
+    }
+  ],
+  "seeds": [42, 100, 2026],
+  "settings": {
+    "population_size": 10,
+    "generations": 5,
+    "epochs": 20,
+    "final_epochs": 100,
+    "use_smote": false
+  }
+}
+```
+
+#### List Format
+```json
+[
+  {
+    "name": "dataset_a",
+    "path": "data/dataset_a.csv",
+    "target": "target_col"
+  },
+  {
+    "name": "dataset_b",
+    "path": "data/dataset_b.csv",
+    "target": "class_label"
+  }
+]
+```
+
+### Multi-Dataset CLI Usage
+
+```bash
+python -m core.multi_dataset_runner --manifest benchmark_manifest.json [OPTIONS]
+```
+
+#### CLI Arguments & Options
+
+| Option | Short | Description | Default |
+|---|---|---|---|
+| `--manifest` | `-m` | Path to JSON manifest file (**required**) | *None* |
+| `--seeds` | `-s` | One or more random seeds (e.g. `--seeds 42 100 2026`) | Manifest or `[42]` |
+| `--population-size` | `-p` | Number of candidate architectures per GA generation | `10` |
+| `--generations` | `-g` | Number of GA evolutionary generations | `5` |
+| `--top-k` | `-k` | Survivor parents selected in tournament selection | `4` |
+| `--mutation-rate` | | Mutation probability per offspring in Genetic NAS | `0.25` |
+| `--epochs` | `-e` | Training epochs per candidate during search | `20` |
+| `--final-epochs` | | Maximum training epochs for final model evaluation | `100` |
+| `--use-smote` | | Apply SMOTE oversampling (fit strictly on train) | `False` |
+| `--output-dir` | `-o` | Base directory to save multi-dataset benchmark runs | `benchmarks` |
+| `--skip-mlp` | | Skip predefined fixed MLP baselines | `False` |
+| `--skip-classical` | | Skip scikit-learn classical ML baselines | `False` |
+| `--run-id` | | Custom run ID prefix (collision-protected) | *Auto timestamp* |
+
+### Output Directory Structure & Artifacts
+
+Each multi-dataset run creates a dedicated base directory (e.g. `benchmarks/multi_dataset_20261012_233000/`):
+
+```
+benchmarks/multi_dataset_20261012_233000/
+│
+├── multi_dataset_config.json      ← Resolved multi-dataset parameters and dataset paths
+├── multi_dataset.log              ← Comprehensive execution log across all datasets and seeds
+├── multi_dataset_summary.json     ← Consolidated JSON with individual run metrics & aggregations
+├── multi_dataset_summary.csv      ← Flat tabular comparison across all datasets, seeds, and methods
+│
+├── employee_promotions_seed42/    ← Isolated benchmark directory for Dataset 1, Seed 42
+│   ├── config.json
+│   ├── benchmark.log
+│   ├── benchmark_summary.json
+│   ├── benchmark_summary.csv
+│   └── ga_best_model.keras, etc.
+│
+├── employee_promotions_seed100/   ← Isolated benchmark directory for Dataset 1, Seed 100
+│   └── ...
+│
+└── customer_churn_seed42/         ← Isolated benchmark directory for Dataset 2, Seed 42
+    └── ...
+```
+
+### Interpreting Multi-Dataset Results
+
+- **Consolidated CSV (`multi_dataset_summary.csv`)**: Contains one row per method evaluated for every `(dataset, seed)` pair. Columns include `dataset_name`, `seed`, `method`, `status`, `val_fitness`, `test_accuracy`, `test_f1`, `test_roc_auc`, `num_parameters`, `unique_evaluations`, `total_evaluations`, `cache_hits`, and timing metrics.
+- **Aggregated Statistics (`multi_dataset_summary.json`)**:
+  - `aggregated_metrics.by_dataset`: Mean and standard deviation of test accuracy, F1 score, validation fitness, and runtimes across seeds for each dataset.
+  - `aggregated_metrics.overall_by_method`: Overall mean and standard deviation for each method across all evaluated datasets and seeds.
+- **Failure Transparency**: If a dataset has an invalid target or missing file, that run is marked `"status": "FAILED"` with explicit error diagnostics. It is never marked as completed, and other runs proceed unaffected.
 
 ---
 
