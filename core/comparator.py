@@ -71,8 +71,12 @@ def run_classification_baselines(
 
             roc = None
             if is_binary and hasattr(clf, 'predict_proba'):
-                y_prob = clf.predict_proba(X_test)[:, 1]
-                roc    = round(roc_auc_score(y_test, y_prob), 5)
+                try:
+                    if len(np.unique(y_test)) == 2:
+                        y_prob = clf.predict_proba(X_test)[:, 1]
+                        roc    = round(roc_auc_score(y_test, y_prob), 5)
+                except Exception:
+                    roc = None
 
             # Estimate parameter count for sklearn models
             try:
@@ -126,7 +130,10 @@ def evaluate_nas_model_classification(model, X_test, y_test, num_classes):
     if is_binary:
         y_prob = model.predict(X_test, verbose=0).flatten()
         y_pred = (y_prob > 0.5).astype(int)
-        roc    = round(roc_auc_score(y_test, y_prob), 5)
+        try:
+            roc = round(roc_auc_score(y_test, y_prob), 5) if len(np.unique(y_test)) == 2 else None
+        except Exception:
+            roc = None
     else:
         y_probs = model.predict(X_test, verbose=0)
         y_pred  = np.argmax(y_probs, axis=1)

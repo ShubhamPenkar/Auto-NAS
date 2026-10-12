@@ -413,12 +413,11 @@ if run_button:
     st.caption("Best genome trained fully with Early Stopping + Learning Rate Scheduling.")
 
     with st.spinner("Training final model..."):
-        X_final = np.concatenate([X_train, X_val])
-        y_final = np.concatenate([y_train, y_val])
         nas_train_start = time.time()
         final_model, final_history = build_final_model(
-            global_best_genome, X_final, y_final,
-            'classification', num_classes, epochs=100
+            global_best_genome, X_train, y_train,
+            'classification', num_classes, epochs=100,
+            X_val=X_val, y_val=y_val
         )
         nas_total_train_time = round(time.time() - nas_train_start, 3)
 

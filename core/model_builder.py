@@ -111,13 +111,14 @@ def compute_fitness(
 
     num_params = model.count_params()
 
-    # Pure val_accuracy — no complexity penalty (baselines have none either)
-    fitness = max(history.history['val_accuracy'])
+    # Fitness corresponding to the checkpoint selected by the training procedure
+    eval_results = model.evaluate(X_val, y_val, verbose=0)
+    fitness = eval_results[1] if isinstance(eval_results, (list, tuple, np.ndarray)) else eval_results
 
     keras.backend.clear_session()
     del model
 
-    return round(fitness, 5), num_params, history
+    return round(float(fitness), 5), num_params, history
 
 
 def build_final_model(
@@ -126,7 +127,9 @@ def build_final_model(
     y_train:      np.ndarray,
     problem_type: str,          # kept for API compatibility
     num_classes:  int = None,
-    epochs:       int = 100
+    epochs:       int = 100,
+    X_val:        np.ndarray = None,
+    y_val:        np.ndarray = None
 ) -> tuple:
     """
     Build and fully train the best model with early stopping + LR scheduling.
@@ -152,13 +155,18 @@ def build_final_model(
         verbose=0
     )
 
+    if X_val is not None and y_val is not None:
+        validation_kwargs = {'validation_data': (X_val, y_val)}
+    else:
+        validation_kwargs = {'validation_split': 0.15}
+
     history = model.fit(
         X_train, y_train,
-        validation_split=0.15,
         epochs=epochs,
         batch_size=32,
         verbose=0,
-        callbacks=[early_stop, lr_scheduler]
+        callbacks=[early_stop, lr_scheduler],
+        **validation_kwargs
     )
 
     return model, history
