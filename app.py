@@ -22,7 +22,7 @@ sys.path.append(os.path.dirname(__file__))
 
 from core.genetic_algorithm import (init_population, create_next_generation,
                                      genome_to_label, set_seed, FitnessCache,
-                                     calculate_population_diversity)
+                                     calculate_population_diversity, run_ga_search)
 from core.model_builder      import compute_fitness, build_final_model
 from core.comparator         import (run_classification_baselines,
                                      evaluate_nas_model_classification)
@@ -320,69 +320,21 @@ if run_button:
     st.caption(f"Evolving {pop_size} architectures × {generations} generations "
                f"| Search space: layers + activation + dropout + optimizer")
 
-    population         = init_population(pop_size)
-    generation_stats   = []
-    global_best_genome = None
-    global_best_score  = -np.inf
-
     progress_bar    = st.progress(0)
     status_text     = st.empty()
     gen_container   = st.container()
     chart_container = st.empty()
 
-    for gen in range(1, generations + 1):
-        scored_population = []
-        gen_results       = []
-        unique_stats      = calculate_population_diversity(population)
-        gen_cache_hits    = 0
+    def _on_genome_eval(gen, idx, total, genome, label, fitness, num_params, was_cached):
+        status_text.markdown(
+            f"<div class='gen-header'>⚡ GEN {gen}/{generations} "
+            f"— [{idx+1}/{total}]: <code>{label}</code></div>",
+            unsafe_allow_html=True
+        )
 
-        for idx, genome in enumerate(population):
-            label = genome_to_label(genome)
-            status_text.markdown(
-                f"<div class='gen-header'>⚡ GEN {gen}/{generations} "
-                f"— [{idx+1}/{len(population)}]: <code>{label}</code></div>",
-                unsafe_allow_html=True
-            )
-
-            cached_entry = fitness_cache.get(genome)
-            if cached_entry is not None:
-                fitness, num_params = cached_entry
-                was_cached = True
-                gen_cache_hits += 1
-            else:
-                fitness, num_params, _ = compute_fitness(
-                    genome, X_train, y_train, X_val, y_val,
-                    'classification', num_classes, epochs=epochs
-                )
-                fitness_cache.set(genome, fitness, num_params)
-                was_cached = False
-
-            scored_population.append((genome, fitness))
-            gen_results.append({
-                'genome':  genome,
-                'label':   label,
-                'fitness': fitness,
-                'params':  num_params,
-                'cached':  was_cached
-            })
-
-            if fitness > global_best_score:
-                global_best_score  = fitness
-                global_best_genome = genome
-
-        gen_results.sort(key=lambda x: x['fitness'], reverse=True)
-        best_g = gen_results[0]['fitness']
-        avg_g  = round(np.mean([r['fitness'] for r in gen_results]), 5)
-
-        generation_stats.append({
-            'generation':       gen,
-            'best_fitness':     best_g,
-            'avg_fitness':      avg_g,
-            'unique_genomes':   unique_stats['unique_count'],
-            'diversity_ratio':  unique_stats['diversity_ratio'],
-            'cache_hits':       gen_cache_hits,
-            'total_cache_hits': fitness_cache.hits
-        })
+    def _on_gen_done(gen, gen_results, gen_stat, unique_stats, gen_cache_hits, best_score, best_genome, stats_so_far):
+        best_g = gen_stat['best_fitness']
+        avg_g  = gen_stat['avg_fitness']
 
         with gen_container:
             st.markdown(
@@ -391,7 +343,7 @@ if run_button:
             )
             for rank, r in enumerate(gen_results):
                 medal = "🥇" if rank == 0 else "🥈" if rank == 1 else "🥉" if rank == 2 else f"#{rank+1}"
-                bar_w = int((r['fitness'] / max(global_best_score, 0.01)) * 100)
+                bar_w = int((r['fitness'] / max(best_score, 0.01)) * 100)
                 cached_badge = ' &nbsp;<span style="color:#00ff88;font-size:0.75rem;font-weight:700">⚡ CACHED</span>' if r.get('cached') else ''
                 st.markdown(f"""<div class="genome-card">
                 {medal} &nbsp; <b>{r['label']}</b>{cached_badge}<br>
@@ -407,22 +359,34 @@ if run_button:
             <span style="color:{ACCENT}"><b>{genome_to_label(gen_results[0]['genome'])}</b></span><br>
             Fitness: <span style="color:{ACCENT2}"><b>{best_g:.5f}</b></span>
             &nbsp;|&nbsp; Population avg: <b>{avg_g:.5f}</b><br>
-            <small style="color:{LABEL_C}">Diversity: <b>{unique_stats['unique_count']}/{len(population)}</b> unique ({unique_stats['diversity_ratio']*100:.0f}%)
+            <small style="color:{LABEL_C}">Diversity: <b>{unique_stats['unique_count']}/{len(gen_results)}</b> unique ({unique_stats['diversity_ratio']*100:.0f}%)
             {cached_msg}</small>
             </div>""", unsafe_allow_html=True)
 
-        chart_container.pyplot(plot_fitness_over_generations(generation_stats, theme=theme))
-
-        if gen < generations:
-            population = create_next_generation(
-                scored_population, pop_size, top_k, mutation_rate
-            )
+        chart_container.pyplot(plot_fitness_over_generations(stats_so_far, theme=theme))
         progress_bar.progress(gen / generations)
+
+    ga_results = run_ga_search(
+        X_train, y_train, X_val, y_val, num_classes,
+        pop_size=pop_size,
+        generations=generations,
+        top_k=top_k,
+        mutation_rate=mutation_rate,
+        epochs=epochs,
+        fitness_cache=fitness_cache,
+        on_genome_evaluated=_on_genome_eval,
+        on_generation_completed=_on_gen_done
+    )
+
+    global_best_genome = ga_results['best_genome']
+    global_best_score  = ga_results['best_fitness']
+    generation_stats   = ga_results['generation_stats']
 
     status_text.markdown(
         f"<div class='gen-header' style='color:{ACCENT}'>✅ EVOLUTION COMPLETE</div>",
         unsafe_allow_html=True
     )
+
 
     # ── STEP 3: Best Architecture ─────────────────────────────────────────────
     st.markdown("---")

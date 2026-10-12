@@ -379,3 +379,140 @@ def genome_to_label(genome: dict) -> str:
     """
     opt = genome.get('optimizer', 'adam')
     return f"layers={genome['layers']} | {genome['activation']} | drop={genome['dropout']} | {opt}"
+
+
+def run_ga_search(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    num_classes: int,
+    pop_size: int = 10,
+    generations: int = 5,
+    top_k: int = 4,
+    mutation_rate: float = 0.25,
+    epochs: int = 20,
+    fitness_cache: FitnessCache = None,
+    compute_fitness_fn = None,
+    on_genome_evaluated = None,
+    on_generation_completed = None,
+    rng = None
+) -> dict:
+    """
+    Execute the Genetic Algorithm search loop across multiple generations.
+
+    Args:
+        X_train: Training features
+        y_train: Training targets
+        X_val: Validation features
+        y_val: Validation targets
+        num_classes: Number of classification classes
+        pop_size: Number of candidate genomes per generation
+        generations: Number of evolutionary generations to run
+        top_k: Number of parent survivors selected in tournament selection
+        mutation_rate: Mutation probability for offspring
+        epochs: Epochs per candidate model evaluation during search
+        fitness_cache: Optional FitnessCache instance (created if None)
+        compute_fitness_fn: Optional callable (genome, X_train, y_train, X_val, y_val,
+                            problem_type, num_classes, epochs) -> (fitness, num_params, history)
+        on_genome_evaluated: Optional callback(gen, idx, total, genome, label, fitness, num_params, was_cached)
+        on_generation_completed: Optional callback(gen, gen_results, gen_stat, unique_stats,
+                                                   gen_cache_hits, best_score, best_genome)
+        rng: Optional random.Random instance for isolated reproducibility
+
+    Returns:
+        dict with:
+            - best_genome: best genome dictionary found
+            - best_fitness: highest fitness score achieved
+            - generation_stats: list of generation metrics dicts
+            - fitness_cache: the FitnessCache instance
+            - final_population: last generation's population
+            - last_generation_results: ranked list of the last generation's scored genomes
+    """
+    if fitness_cache is None:
+        fitness_cache = FitnessCache()
+
+    if compute_fitness_fn is None:
+        from core.model_builder import compute_fitness as default_compute_fitness
+        compute_fitness_fn = default_compute_fitness
+
+    population = init_population(pop_size, rng=rng)
+    generation_stats = []
+    global_best_genome = None
+    global_best_score = -np.inf
+    last_gen_results = []
+
+    for gen in range(1, generations + 1):
+        scored_population = []
+        gen_results = []
+        unique_stats = calculate_population_diversity(population)
+        gen_cache_hits = 0
+
+        for idx, genome in enumerate(population):
+            label = genome_to_label(genome)
+            cached_entry = fitness_cache.get(genome)
+            if cached_entry is not None:
+                fitness, num_params = cached_entry
+                was_cached = True
+                gen_cache_hits += 1
+            else:
+                fitness, num_params, _ = compute_fitness_fn(
+                    genome, X_train, y_train, X_val, y_val,
+                    'classification', num_classes, epochs=epochs
+                )
+                fitness_cache.set(genome, fitness, num_params)
+                was_cached = False
+
+            scored_population.append((genome, fitness))
+            gen_results.append({
+                'genome':  genome,
+                'label':   label,
+                'fitness': fitness,
+                'params':  num_params,
+                'cached':  was_cached
+            })
+
+            if fitness > global_best_score:
+                global_best_score  = fitness
+                global_best_genome = genome
+
+            if on_genome_evaluated:
+                on_genome_evaluated(
+                    gen, idx, len(population), genome, label, fitness, num_params, was_cached
+                )
+
+        gen_results.sort(key=lambda x: x['fitness'], reverse=True)
+        best_g = gen_results[0]['fitness']
+        avg_g  = round(float(np.mean([r['fitness'] for r in gen_results])), 5)
+
+        gen_stat = {
+            'generation':       gen,
+            'best_fitness':     best_g,
+            'avg_fitness':      avg_g,
+            'unique_genomes':   unique_stats['unique_count'],
+            'diversity_ratio':  unique_stats['diversity_ratio'],
+            'cache_hits':       gen_cache_hits,
+            'total_cache_hits': fitness_cache.hits
+        }
+        generation_stats.append(gen_stat)
+        last_gen_results = gen_results
+
+        if on_generation_completed:
+            on_generation_completed(
+                gen, gen_results, gen_stat, unique_stats, gen_cache_hits,
+                global_best_score, global_best_genome, generation_stats
+            )
+
+        if gen < generations:
+            population = create_next_generation(
+                scored_population, pop_size, top_k, mutation_rate, rng=rng
+            )
+
+    return {
+        'best_genome': global_best_genome,
+        'best_fitness': global_best_score,
+        'generation_stats': generation_stats,
+        'fitness_cache': fitness_cache,
+        'final_population': population,
+        'last_generation_results': last_gen_results
+    }

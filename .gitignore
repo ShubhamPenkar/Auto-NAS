@@ -58,3 +58,6 @@ Thumbs.db
 # Model artifacts
 *.keras
 *.h5
+
+# Experiment runs
+experiments/
