@@ -88,7 +88,7 @@ def plot_fitness_over_generations(generation_stats: list, theme: str = 'light') 
     ax.fill_between(generations, avg_fitness, best_fitness, alpha=0.12, color=c['acc_col'])
 
     ax.set_xlabel('Generation', color=c['text'], fontsize=12)
-    ax.set_ylabel('Fitness (Val Accuracy)', color=c['text'], fontsize=12)
+    ax.set_ylabel('Fitness (exp of -Val Log-Loss)', color=c['text'], fontsize=12)
     ax.set_title('Fitness Evolution Across Generations', color=c['title'],
                  fontsize=14, fontweight='bold')
     ax.tick_params(colors=c['text'])
@@ -148,7 +148,8 @@ def plot_architecture(genome: dict, theme: str = 'light') -> plt.Figure:
 def plot_training_curve(history_dict: dict, problem_type: str = 'classification',
                         theme: str = 'light') -> plt.Figure:
     c = _t(theme)
-    has_lr  = 'lr' in history_dict
+    has_lr = 'lr' in history_dict or 'learning_rate' in history_dict
+    lr_key = 'lr' if 'lr' in history_dict else 'learning_rate'
     n_plots = 3 if has_lr else 2
 
     fig, axes = plt.subplots(1, n_plots, figsize=(6 * n_plots, 4))
@@ -183,7 +184,7 @@ def plot_training_curve(history_dict: dict, problem_type: str = 'classification'
     if has_lr:
         ax3 = axes[2]
         ax3.set_facecolor(c['bg'])
-        ax3.plot(epochs, history_dict['lr'], color=c['lr_col'], lw=2, label='Learning Rate')
+        ax3.plot(epochs, history_dict[lr_key], color=c['lr_col'], lw=2, label='Learning Rate')
         ax3.set_title('Learning Rate Schedule', color=c['title'], fontsize=12, fontweight='bold')
         ax3.set_xlabel('Epoch', color=c['text'])
         ax3.set_ylabel('LR', color=c['text'])

@@ -43,7 +43,18 @@ def get_nn_visualizer_html(genome: dict = None, input_dim: int = 5, num_classes:
     )
 
     # Build the layer selector options, marking the correct one as selected
-    layer_options_data = [
+    import json
+    layer_configs_map = {}
+    layer_options_data = []
+
+    if genome and 'layers' in genome and genome['layers']:
+        layer_configs_map['evolved'] = [int(x) for x in genome['layers']]
+        layer_options_data.append(('evolved', f"🧬 Evolved {genome['layers']}", [int(x) for x in genome['layers']]))
+        selected_key = 'evolved'
+    else:
+        selected_key = '2'
+
+    presets = [
         (1, "[128]",                         [128]),
         (2, "[128, 64]",                     [128, 64]),
         (3, "[256, 128, 64]",                [256, 128, 64]),
@@ -51,19 +62,16 @@ def get_nn_visualizer_html(genome: dict = None, input_dim: int = 5, num_classes:
         (5, "[512, 256, 128, 64, 32]",       [512, 256, 128, 64, 32]),
         (6, "[1024, 512, 256, 128, 64, 32]", [1024, 512, 256, 128, 64, 32]),
     ]
-
-    # Find closest match for preset_layers
-    def layer_match_score(candidate):
-        if len(candidate) != len(preset_layers):
-            return 999
-        return sum(abs(a - b) for a, b in zip(candidate, preset_layers))
-
-    best_layer_n = min(layer_options_data, key=lambda x: layer_match_score(x[2]))[0]
+    for key, lbl, lyr in presets:
+        layer_configs_map[str(key)] = lyr
+        layer_options_data.append((str(key), f"{key} Layer{'s' if key > 1 else ''} {lbl}", lyr))
 
     layer_options_html = ""
-    for n, label, _ in layer_options_data:
-        sel = 'selected' if n == best_layer_n else ''
-        layer_options_html += f'<option value="{n}" {sel}>{n} Layer{"s" if n > 1 else ""} {label}</option>\n'
+    for k, label, _ in layer_options_data:
+        sel = 'selected' if str(k) == str(selected_key) else ''
+        layer_options_html += f'<option value="{k}" {sel}>{label}</option>\\n'
+
+    layer_configs_json = json.dumps(layer_configs_map)
 
     act_options_html = ""
     for act in ['ReLU', 'Tanh', 'ELU', 'SELU']:
@@ -224,23 +232,19 @@ const PAL = {{
   activePulse: '#7b2ff7',
 }};
 
-function getLayerSizes(n) {{
-  return [
-    [128],
-    [128,64],
-    [256,128,64],
-    [512,256,128,64],
-    [512,256,128,64,32],
-    [1024,512,256,128,64,32],
-  ][n-1];
+const LAYER_CONFIGS = {layer_configs_json};
+
+function getLayerSizes(val) {{
+  return LAYER_CONFIGS[val] || [128, 64];
 }}
 
 function buildNet() {{
-  const nLayers   = parseInt(document.getElementById('sel-layers').value);
+  const layerKey   = document.getElementById('sel-layers').value;
   const activation = document.getElementById('sel-act').value;
   const dropout   = parseFloat(document.getElementById('sel-drop').value);
   const optimizer = document.getElementById('sel-opt').value;
-  const hiddenSizes = getLayerSizes(nLayers);
+  const hiddenSizes = getLayerSizes(layerKey);
+  const nLayers   = hiddenSizes.length;
 
   const allLayers = [
     {{ type:'input',  size:INPUT_N,  label:'Input',    sublabel:INPUT_N+' features' }},
