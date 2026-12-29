@@ -18,22 +18,47 @@ from sklearn.naive_bayes   import GaussianNB
 from sklearn.metrics       import accuracy_score, f1_score, roc_auc_score
 
 
-def _get_classification_models():
+def measure_inference_time(predict, X, repeats: int = 5) -> float:
+    """
+    Median seconds for predict(X), after one untimed warm-up call.
+
+    The first call can include one-off costs (TensorFlow graph tracing, thread pool
+    start-up) that say nothing about steady-state speed.
+    """
+    predict(X)
+    timings = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        predict(X)
+        timings.append(time.perf_counter() - t0)
+    return round(float(np.median(timings)), 6)
+
+
+def measure_model_inference_time(model, X) -> float:
+    """Inference time of a Keras model, given the whole array at once like scikit-learn."""
+    batch_size = max(1, min(len(X), 1024))
+    return measure_inference_time(
+        lambda data: model.predict(data, batch_size=batch_size, verbose=0), X
+    )
+
+
+def _get_classification_models(seed: int = 42, num_classes: int = 2):
     models = {
-        "Logistic Regression": LogisticRegression(max_iter=500, random_state=42),
-        "Random Forest":       RandomForestClassifier(n_estimators=100, random_state=42),
-        "Extra Trees":         ExtraTreesClassifier(n_estimators=100, random_state=42),
-        "Gradient Boosting":   GradientBoostingClassifier(n_estimators=100, random_state=42),
-        "SVM (RBF)":           SVC(kernel='rbf', probability=True, random_state=42),
+        "Logistic Regression": LogisticRegression(max_iter=500, random_state=seed),
+        "Random Forest":       RandomForestClassifier(n_estimators=100, random_state=seed),
+        "Extra Trees":         ExtraTreesClassifier(n_estimators=100, random_state=seed),
+        "Gradient Boosting":   GradientBoostingClassifier(n_estimators=100, random_state=seed),
+        "SVM (RBF)":           SVC(kernel='rbf', probability=True, random_state=seed),
         "KNN":                 KNeighborsClassifier(n_neighbors=5),
-        "Decision Tree":       DecisionTreeClassifier(random_state=42),
+        "Decision Tree":       DecisionTreeClassifier(random_state=seed),
         "Naive Bayes":         GaussianNB(),
     }
     try:
         from xgboost import XGBClassifier
+        xgb_metric = 'mlogloss' if num_classes and num_classes > 2 else 'logloss'
         models["XGBoost"] = XGBClassifier(
-            n_estimators=100, random_state=42,
-            eval_metric='logloss', verbosity=0
+            n_estimators=100, random_state=seed,
+            eval_metric=xgb_metric, verbosity=0
         )
     except ImportError:
         pass
@@ -45,24 +70,27 @@ def run_classification_baselines(
     y_train: np.ndarray,
     X_test:  np.ndarray,
     y_test:  np.ndarray,
-    num_classes: int
+    num_classes: int,
+    seed: int = 42
 ) -> list:
     """
     Train and evaluate all classification baselines.
 
     Returns list of result dicts:
-        model, accuracy, f1, roc_auc, predict_time, params, status
+        model, accuracy, f1, roc_auc, predict_time, train_time, params, status
     """
     results   = []
     is_binary = (num_classes == 2)
 
-    for name, clf in _get_classification_models().items():
+    for name, clf in _get_classification_models(seed=seed, num_classes=num_classes).items():
         try:
+            t_train = time.time()
             clf.fit(X_train, y_train)
-            # Measure prediction time only — fair comparison with NAS inference time
-            t0      = time.time()
+            train_time = round(time.time() - t_train, 6)
+
             y_pred  = clf.predict(X_test)
-            elapsed = round(time.time() - t0, 6)
+            # Same warmed-up measurement as the neural models
+            elapsed = measure_inference_time(clf.predict, X_test)
 
             acc = round(accuracy_score(y_test, y_pred), 5)
             f1  = round(f1_score(y_test, y_pred,
@@ -83,8 +111,10 @@ def run_classification_baselines(
                 if hasattr(clf, 'coef_'):
                     params = int(clf.coef_.size + (clf.intercept_.size if hasattr(clf, 'intercept_') else 0))
                 elif hasattr(clf, 'estimators_'):
+                    # Flatten in case estimators_ is 2D (e.g. multiclass GradientBoosting)
+                    est_list = np.asarray(clf.estimators_).ravel()
                     params = sum(
-                        e.tree_.node_count for e in clf.estimators_
+                        e.tree_.node_count for e in est_list
                         if hasattr(e, 'tree_')
                     )
                 elif hasattr(clf, 'tree_'):
@@ -102,6 +132,7 @@ def run_classification_baselines(
                 'f1':         f1,
                 'roc_auc':    roc,
                 'predict_time': elapsed,
+                'train_time': train_time,
                 'params':     params,
                 'status':     'ok'
             })
@@ -113,6 +144,7 @@ def run_classification_baselines(
                 'f1':         None,
                 'roc_auc':    None,
                 'predict_time': None,
+                'train_time': None,
                 'params':     None,
                 'status':     f'error: {str(e)[:60]}'
             })

@@ -58,6 +58,7 @@ Thumbs.db
 # Model artifacts
 *.keras
 *.h5
+*_preprocessor.joblib
 
 # Experiment runs
 experiments/

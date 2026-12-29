@@ -13,8 +13,8 @@ from typing import Dict, Any, Tuple
 import numpy as np
 from tensorflow import keras
 
-from core.model_builder import build_final_model
-from core.comparator import evaluate_nas_model_classification
+from core.model_builder import build_final_model, log_loss_score
+from core.comparator import evaluate_nas_model_classification, measure_model_inference_time
 
 
 # Standard, conventional MLP baseline configurations
@@ -105,13 +105,11 @@ def train_and_evaluate_fixed_mlp(
     train_time = round(time.time() - t_train_start, 4)
 
     # Evaluate validation score (same metric as search fitness)
-    val_eval = model.evaluate(X_val, y_val, verbose=0)
-    val_fitness = round(float(val_eval[1] if isinstance(val_eval, (list, tuple, np.ndarray)) else val_eval), 5)
+    val_fitness = round(log_loss_score(model, X_val, y_val), 5)
 
     # Evaluate held-out test score
-    t_pred_start = time.time()
     test_metrics = evaluate_nas_model_classification(model, X_test, y_test, num_classes)
-    predict_time = round(time.time() - t_pred_start, 6)
+    predict_time = measure_model_inference_time(model, X_test)
 
     actual_epochs = len(history.history.get("loss", []))
     num_params = int(model.count_params())

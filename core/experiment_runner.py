@@ -35,8 +35,11 @@ from core.genetic_algorithm import (
 from core.model_builder import build_final_model
 from core.comparator import (
     run_classification_baselines,
-    evaluate_nas_model_classification
+    evaluate_nas_model_classification,
+    measure_model_inference_time
 )
+from core.ensemble import build_final_ensemble
+from core.inference import save_model_bundle
 from utils.preprocessor import preprocess
 
 
@@ -69,6 +72,7 @@ class ExperimentConfig:
     mutation_rate: float = 0.25
     epochs: int = 20
     final_epochs: int = 100
+    ensemble_size: int = 3
     use_smote: bool = False
     output_dir: str = "experiments"
     run_baselines: bool = True
@@ -111,6 +115,8 @@ class ExperimentConfig:
             raise ValueError(f"Epochs per candidate model must be at least 1, got {self.epochs}.")
         if self.final_epochs < 1:
             raise ValueError(f"Final training epochs must be at least 1, got {self.final_epochs}.")
+        if self.ensemble_size < 1:
+            raise ValueError(f"Ensemble size must be at least 1, got {self.ensemble_size}.")
         if not self.output_dir:
             raise ValueError("Output directory must be specified.")
 
@@ -190,7 +196,8 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
       5. Loads dataset and applies leakage-free preprocessing.
       6. Executes genetic architecture search with fitness caching and diversity tracking.
       7. Saves generation_metrics.csv.
-      8. Fully trains the best discovered architecture on train+val with early stopping.
+      8. Fully trains the best few discovered architectures with early stopping on the
+         validation split, and averages them if that scores better on validation.
       9. Evaluates final model on held-out test set.
       10. Benchmarks against classical ML baselines (if enabled).
       11. Saves best model artifact within the run directory (preserves root best_model.keras).
@@ -255,13 +262,15 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
 
         # Step 3: Leakage-safe Preprocessing
         logger.info("Applying leakage-safe preprocessing (70/15/15 train/val/test split)...")
-        X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names = preprocess(
+        X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names, preprocessor = preprocess(
             df,
             config.target_column,
             problem_type="classification",
             use_smote=config.use_smote,
-            random_state=config.seed
+            random_state=config.seed,
+            return_preprocessor=True
         )
+        logger.info(f"Preprocessing report: {preprocessor.report_}")
 
         logger.info(
             f"Preprocessing complete: Train={len(X_train)}, Val={len(X_val)}, "
@@ -324,15 +333,14 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
         # Step 6: Final Model Training
         logger.info(f"Training final NAS model (up to {config.final_epochs} epochs with EarlyStopping)...")
         nas_train_t0 = time.time()
-        final_model, final_history = build_final_model(
-            global_best_genome,
-            X_train, y_train,
-            problem_type="classification",
-            num_classes=num_classes,
+        final = build_final_ensemble(
+            fitness_cache.top_genomes(config.ensemble_size),
+            X_train, y_train, num_classes, X_val, y_val,
             epochs=config.final_epochs,
-            X_val=X_val,
-            y_val=y_val
+            build_fn=build_final_model
         )
+        final_model, final_history = final["model"], final["history"]
+        logger.info(f"Final model averages {len(final['genomes'])} network(s).")
         nas_train_time = round(time.time() - nas_train_t0, 4)
         actual_epochs = len(final_history.history.get("loss", []))
         num_parameters = final_model.count_params()
@@ -340,11 +348,10 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
 
         # Step 7: Final Test Set Evaluation
         logger.info("Evaluating final model on held-out test set...")
-        t_pred_start = time.time()
         nas_metrics = evaluate_nas_model_classification(
             final_model, X_test, y_test, num_classes
         )
-        nas_predict_time = round(time.time() - t_pred_start, 6)
+        nas_predict_time = measure_model_inference_time(final_model, X_test)
 
         logger.info(
             f"Final Test Results -> Accuracy: {nas_metrics['accuracy']:.5f}, "
@@ -355,7 +362,7 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
         # Step 8: Save Model Artifact (Inside run_dir ONLY)
         model_artifact_path = os.path.join(run_dir, "best_model.keras")
         try:
-            final_model.save(model_artifact_path)
+            save_model_bundle(final_model, preprocessor, model_artifact_path)
             logger.info(f"Saved best model artifact -> {model_artifact_path}")
             model_saved = True
         except Exception as e:
@@ -366,9 +373,17 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
         baseline_results = []
         if config.run_baselines:
             logger.info("Running classical ML baseline comparisons...")
-            baseline_results = run_classification_baselines(
-                X_train, y_train, X_test, y_test, num_classes
-            )
+            try:
+                baseline_results = run_classification_baselines(
+                    X_train, y_train, X_test, y_test, num_classes, seed=config.seed
+                )
+            except TypeError as te:
+                if "unexpected keyword argument 'seed'" in str(te):
+                    baseline_results = run_classification_baselines(
+                        X_train, y_train, X_test, y_test, num_classes
+                    )
+                else:
+                    raise
             ok_baselines = [b for b in baseline_results if b.get("status") == "ok"]
             logger.info(f"Evaluated {len(ok_baselines)} classical baseline models.")
             for b in ok_baselines:
@@ -406,7 +421,8 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
                 "test_rows": int(len(X_test)),
                 "num_features": int(X_train.shape[1]),
                 "num_classes": int(num_classes),
-                "feature_names": list(feature_names)
+                "feature_names": list(feature_names),
+                "preprocessing": preprocessor.report_
             },
             "search": {
                 "generations": config.generations,
@@ -418,6 +434,7 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
             "final_model": {
                 "model_saved": model_saved,
                 "model_path": "best_model.keras" if model_saved else None,
+                "ensemble_genomes": final["genomes"],
                 "parameters": int(num_parameters),
                 "epochs_trained": int(actual_epochs),
                 "train_time_seconds": float(nas_train_time),
@@ -537,6 +554,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=100,
         help="Maximum training epochs for the final selected NAS model."
     )
+    parser.add_argument(
+        "--ensemble-size",
+        type=int,
+        default=3,
+        help="Fully train this many of the best architectures and average them (1 = single model)."
+    )
 
     # Advanced & Preprocessing options
     parser.add_argument(
@@ -583,6 +606,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             mutation_rate=args.mutation_rate,
             epochs=args.epochs,
             final_epochs=args.final_epochs,
+            ensemble_size=args.ensemble_size,
             use_smote=args.use_smote,
             output_dir=args.output_dir,
             run_baselines=not args.skip_baselines,

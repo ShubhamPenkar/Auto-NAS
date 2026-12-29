@@ -74,7 +74,7 @@ def test_categorical_encoder_train_only_handles_unseen():
         df, target_col='target'
     )
 
-    assert 'cat_col' in feature_names
+    assert any(name.startswith('cat_col=') for name in feature_names)
     assert X_train.shape[0] == 14
     assert X_val.shape[0] == 3
     assert X_test.shape[0] == 3
@@ -208,7 +208,7 @@ def test_missing_target_rows_dropped():
 # ─────────────────────────────────────────────────────────────────────────────
 
 def test_fitness_corresponds_to_restored_checkpoint():
-    """Ensure compute_fitness returns the validation accuracy of the restored checkpoint."""
+    """Ensure compute_fitness scores the restored checkpoint, not the last epoch."""
     np.random.seed(42)
     X_train = np.random.randn(80, 4)
     y_train = np.random.randint(0, 2, 80)
@@ -227,17 +227,16 @@ def test_fitness_corresponds_to_restored_checkpoint():
         problem_type='classification', num_classes=2, epochs=8
     )
 
-    # Fitness must be a valid float accuracy between 0 and 1
+    # Fitness is exp(-log-loss), so it lies between 0 and 1
     assert 0.0 <= fitness <= 1.0
     assert isinstance(fitness, float)
     assert params > 0
 
     # The checkpoint selected is the one with minimum val_loss
     best_epoch_idx = int(np.argmin(history.history['val_loss']))
-    expected_val_acc = round(float(history.history['val_accuracy'][best_epoch_idx]), 5)
-
-    # Check fitness equals the val_accuracy of that selected checkpoint
-    assert fitness == expected_val_acc
+    # val_loss is log-loss plus the (non-negative) L2 penalty of that checkpoint
+    val_loss = history.history['val_loss'][best_epoch_idx]
+    assert 0 <= val_loss - (-np.log(fitness)) < 0.05
 
 
 # ─────────────────────────────────────────────────────────────────────────────

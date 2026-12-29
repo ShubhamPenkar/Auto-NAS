@@ -48,7 +48,9 @@ def canonical_genome_repr(genome: dict) -> tuple:
     activation = str(genome.get('activation', 'relu')).strip().lower()
     dropout = round(float(genome.get('dropout', 0.0)), 4)
     optimizer = str(genome.get('optimizer', 'adam')).strip().lower()
-    return (layers, activation, dropout, optimizer)
+    learning_rate = round(float(genome.get('learning_rate', DEFAULT_LEARNING_RATE)), 8)
+    l2 = round(float(genome.get('l2', DEFAULT_L2)), 8)
+    return (layers, activation, dropout, optimizer, learning_rate, l2)
 
 
 def hash_genome(genome: dict) -> str:
@@ -65,6 +67,7 @@ class FitnessCache:
     """
     def __init__(self):
         self._cache = {}
+        self._genomes = {}
         self._hits = 0
         self._misses = 0
 
@@ -87,6 +90,7 @@ class FitnessCache:
 
         key = canonical_genome_repr(genome)
         self._cache[key] = (fitness_val, int(num_params))
+        self._genomes[key] = genome
         self._misses += 1
 
     @property
@@ -101,8 +105,18 @@ class FitnessCache:
     def size(self) -> int:
         return len(self._cache)
 
+    def __contains__(self, genome: dict) -> bool:
+        """Whether a genome was already evaluated (does not count as a cache hit)."""
+        return canonical_genome_repr(genome) in self._cache
+
+    def top_genomes(self, n: int) -> list:
+        """The n best distinct genomes evaluated so far, best first."""
+        ranked = sorted(self._cache, key=lambda k: self._cache[k][0], reverse=True)
+        return [self._genomes[k] for k in ranked[:n]]
+
     def clear(self):
         self._cache.clear()
+        self._genomes.clear()
         self._hits = 0
         self._misses = 0
 
@@ -150,6 +164,12 @@ DROPOUT_OPTIONS = [0.0, 0.1, 0.2, 0.3]
 # Optimizer options — GA also evolves the optimizer
 OPTIMIZER_OPTIONS = ['adam', 'rmsprop', 'adamw']
 
+# Training settings. Genomes without these keys use the defaults.
+LEARNING_RATE_OPTIONS = [0.0003, 0.001, 0.003]
+DEFAULT_LEARNING_RATE = 0.001
+L2_OPTIONS = [1e-5, 1e-4, 1e-3]
+DEFAULT_L2 = 1e-4
+
 # Architecture depth limits
 MIN_LAYERS = 1
 MAX_LAYERS = 6
@@ -161,7 +181,9 @@ MAX_LAYERS = 6
 #   'layers':     [128, 64, 32],   ← list of hidden layer sizes
 #   'activation': 'relu',          ← activation function for all hidden layers
 #   'dropout':    0.2,             ← dropout rate after each hidden layer
-#   'optimizer':  'adam'           ← evolved optimizer
+#   'optimizer':  'adam',          ← evolved optimizer
+#   'learning_rate': 0.001,        ← evolved learning rate
+#   'l2':         0.0001           ← evolved L2 weight penalty
 # }
 
 
@@ -170,7 +192,7 @@ def random_genome(rng=None) -> dict:
     Create one random genome — a full neural network blueprint.
 
     Returns:
-        dict with keys: layers, activation, dropout, optimizer
+        dict with keys: layers, activation, dropout, optimizer, learning_rate, l2
     """
     r = _get_rng(rng)
     num_layers = r.randint(MIN_LAYERS, MAX_LAYERS)
@@ -178,7 +200,9 @@ def random_genome(rng=None) -> dict:
         'layers':     [r.choice(LAYER_SIZE_OPTIONS) for _ in range(num_layers)],
         'activation': r.choice(ACTIVATION_OPTIONS),
         'dropout':    r.choice(DROPOUT_OPTIONS),
-        'optimizer':  r.choice(OPTIMIZER_OPTIONS)
+        'optimizer':  r.choice(OPTIMIZER_OPTIONS),
+        'learning_rate': r.choice(LEARNING_RATE_OPTIONS),
+        'l2':         r.choice(L2_OPTIONS)
     }
 
 
@@ -268,8 +292,18 @@ def crossover(parent_a: dict, parent_b: dict, rng=None) -> dict:
         'layers':     child_layers if child_layers else [r.choice(LAYER_SIZE_OPTIONS)],
         'activation': child_activation,
         'dropout':    child_dropout,
-        'optimizer':  child_optimizer
+        'optimizer':  child_optimizer,
+        'learning_rate': r.choice([
+            parent_a.get('learning_rate', DEFAULT_LEARNING_RATE),
+            parent_b.get('learning_rate', DEFAULT_LEARNING_RATE)
+        ]),
+        'l2': r.choice([parent_a.get('l2', DEFAULT_L2), parent_b.get('l2', DEFAULT_L2)])
     }
+
+
+def _different(options: list, current, r):
+    """Pick any option except the current value."""
+    return r.choice([o for o in options if o != current])
 
 
 def mutate(genome: dict, mutation_rate: float = 0.3, rng=None) -> dict:
@@ -283,6 +317,10 @@ def mutate(genome: dict, mutation_rate: float = 0.3, rng=None) -> dict:
       4. Change the activation function
       5. Change the dropout rate
       6. Change the optimizer
+      7. Change the learning rate
+      8. Change the L2 penalty
+
+    A triggered mutation always changes the genome.
 
     Args:
         genome: The genome dict to mutate
@@ -296,35 +334,47 @@ def mutate(genome: dict, mutation_rate: float = 0.3, rng=None) -> dict:
         'layers':     genome['layers'].copy(),
         'activation': genome['activation'],
         'dropout':    genome['dropout'],
-        'optimizer':  genome.get('optimizer', 'adam')
+        'optimizer':  genome.get('optimizer', 'adam'),
+        'learning_rate': genome.get('learning_rate', DEFAULT_LEARNING_RATE),
+        'l2':         genome.get('l2', DEFAULT_L2)
     }
 
     if r.random() < mutation_rate:
-        mutation_type = r.choice([
-            'change_layer', 'add_layer', 'remove_layer',
-            'change_activation', 'change_dropout', 'change_optimizer'
-        ])
+        # Only offer mutations that are possible for this genome
+        mutation_types = ['change_layer', 'change_activation', 'change_dropout',
+                          'change_optimizer', 'change_learning_rate', 'change_l2']
+        if len(genome['layers']) < MAX_LAYERS:
+            mutation_types.append('add_layer')
+        if len(genome['layers']) > MIN_LAYERS:
+            mutation_types.append('remove_layer')
+        mutation_type = r.choice(mutation_types)
 
-        if mutation_type == 'change_layer' and genome['layers']:
+        if mutation_type == 'change_layer':
             idx = r.randint(0, len(genome['layers']) - 1)
-            genome['layers'][idx] = r.choice(LAYER_SIZE_OPTIONS)
+            genome['layers'][idx] = _different(LAYER_SIZE_OPTIONS, genome['layers'][idx], r)
 
-        elif mutation_type == 'add_layer' and len(genome['layers']) < MAX_LAYERS:
+        elif mutation_type == 'add_layer':
             idx = r.randint(0, len(genome['layers']))
             genome['layers'].insert(idx, r.choice(LAYER_SIZE_OPTIONS))
 
-        elif mutation_type == 'remove_layer' and len(genome['layers']) > MIN_LAYERS:
+        elif mutation_type == 'remove_layer':
             idx = r.randint(0, len(genome['layers']) - 1)
             genome['layers'].pop(idx)
 
         elif mutation_type == 'change_activation':
-            genome['activation'] = r.choice(ACTIVATION_OPTIONS)
+            genome['activation'] = _different(ACTIVATION_OPTIONS, genome['activation'], r)
 
         elif mutation_type == 'change_dropout':
-            genome['dropout'] = r.choice(DROPOUT_OPTIONS)
+            genome['dropout'] = _different(DROPOUT_OPTIONS, genome['dropout'], r)
 
         elif mutation_type == 'change_optimizer':
-            genome['optimizer'] = r.choice(OPTIMIZER_OPTIONS)
+            genome['optimizer'] = _different(OPTIMIZER_OPTIONS, genome['optimizer'], r)
+
+        elif mutation_type == 'change_learning_rate':
+            genome['learning_rate'] = _different(LEARNING_RATE_OPTIONS, genome['learning_rate'], r)
+
+        elif mutation_type == 'change_l2':
+            genome['l2'] = _different(L2_OPTIONS, genome['l2'], r)
 
     return genome
 
@@ -335,37 +385,46 @@ def create_next_generation(
     top_k: int = 5,
     mutation_rate: float = 0.3,
     tournament_size: int = 3,
-    rng=None
+    rng=None,
+    already_evaluated=()
 ) -> list:
     """
     Full evolution pipeline for one generation:
-    Tournament Selection → Elitism → Crossover → Mutation
+    Tournament Selection (mating pool) → Elitism (preserve best) → Crossover → Mutation
 
     Args:
         scored_population: List of (genome, fitness_score) tuples
         pop_size: Size of the next generation
-        top_k: How many survivors (parents)
+        top_k: How many candidate parents to select into the mating pool
         mutation_rate: Probability of mutation
         tournament_size: Candidates per tournament round
         rng: Optional random.Random instance
+        already_evaluated: Container of genomes (e.g. a FitnessCache). Offspring found in it,
+                           or repeated within the new generation, are mutated until new, so
+                           the budget goes on untried architectures.
     Returns:
         New population of genome dicts
     """
     r = _get_rng(rng)
-    elite = tournament_selection(scored_population, top_k, tournament_size, rng=rng)
+    # Select mating pool of parents via tournament selection
+    parents = tournament_selection(scored_population, top_k, tournament_size, rng=rng)
 
+    # Elitism: retain the single best individual to ensure monotonic best-fitness tracking
     best_genome = max(scored_population, key=lambda x: x[1])[0]
     new_population = [best_genome]
+    new_keys = {canonical_genome_repr(best_genome)}
 
-    for g in elite:
-        if len(new_population) < pop_size:
-            new_population.append(g)
-
+    # Generate offspring via crossover and mutation until population size is reached
     while len(new_population) < pop_size:
-        parent_a = r.choice(elite)
-        parent_b = r.choice(elite)
+        parent_a = r.choice(parents)
+        parent_b = r.choice(parents)
         child    = crossover(parent_a, parent_b, rng=rng)
         child    = mutate(child, mutation_rate, rng=rng)
+        for _ in range(50):
+            if canonical_genome_repr(child) not in new_keys and child not in already_evaluated:
+                break
+            child = mutate(child, 1.0, rng=rng)
+        new_keys.add(canonical_genome_repr(child))
         new_population.append(child)
 
     return new_population
@@ -375,10 +434,15 @@ def genome_to_label(genome: dict) -> str:
     """
     Convert a genome dict to a human-readable string for display.
 
-    Example: "layers=[128, 64] | relu | drop=0.2 | adam"
+    Example: "layers=[128, 64] | relu | drop=0.2 | adam | lr=0.001 | l2=0.0001"
     """
     opt = genome.get('optimizer', 'adam')
-    return f"layers={genome['layers']} | {genome['activation']} | drop={genome['dropout']} | {opt}"
+    label = f"layers={genome['layers']} | {genome['activation']} | drop={genome['dropout']} | {opt}"
+    if 'learning_rate' in genome:
+        label += f" | lr={genome['learning_rate']}"
+    if 'l2' in genome:
+        label += f" | l2={genome['l2']}"
+    return label
 
 
 def run_ga_search(
@@ -505,7 +569,8 @@ def run_ga_search(
 
         if gen < generations:
             population = create_next_generation(
-                scored_population, pop_size, top_k, mutation_rate, rng=rng
+                scored_population, pop_size, top_k, mutation_rate, rng=rng,
+                already_evaluated=fitness_cache
             )
 
     return {

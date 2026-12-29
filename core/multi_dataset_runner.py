@@ -33,6 +33,7 @@ os.environ.setdefault('TF_ENABLE_ONEDNN_OPTS', '0')
 import numpy as np
 import pandas as pd
 
+from core.genetic_algorithm import genome_to_label
 from core.benchmark_runner import (
     BenchmarkConfig,
     run_benchmark,
@@ -362,7 +363,10 @@ def compute_aggregated_metrics(run_records: List[Dict[str, Any]]) -> Dict[str, A
         for method in run.get("methods", []):
             if method.get("status") != "ok":
                 continue
-            m_name = method.get("method")
+            if method.get("method") in ("Fixed MLP", "Classical ML"):
+                m_name = method.get("name") or method.get("method")
+            else:
+                m_name = method.get("method") or method.get("name")
             if not m_name:
                 continue
 
@@ -610,7 +614,7 @@ def run_multi_dataset_benchmark(
                         "train_time_seconds": m.get("train_time_seconds"),
                         "inference_time_seconds": m.get("inference_time_seconds"),
                         "total_time_seconds": m.get("total_time_seconds"),
-                        "architecture_summary": m.get("description") or "N/A",
+                        "architecture_summary": genome_to_label(m["genome"]) if m.get("genome") else (m.get("description") or "N/A"),
                         "run_dir": bench_summary.get("run_dir")
                     })
 
@@ -707,7 +711,7 @@ def run_multi_dataset_benchmark(
             "shared_split": "70/15/15 train/val/test split generated per dataset and seed",
             "leakage_safe": "Preprocessing transformations fit strictly on training partition per dataset and seed",
             "budget_matching": "Random search unique candidate evaluations matched to Genetic NAS unique candidate evaluations",
-            "selection_metric": "Validation accuracy on held-out validation split (never test)",
+            "selection_metric": "exp(-log-loss) on held-out validation split (never test)",
             "test_isolation": "Test set insulated from search decisions, candidate evaluation, and early stopping"
         },
         "config": resolved_config,

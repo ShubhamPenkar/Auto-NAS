@@ -60,7 +60,7 @@ def run_random_search(
     Returns:
         dict containing:
             - best_genome: architecture dictionary with highest validation fitness
-            - best_fitness: highest validation accuracy achieved
+            - best_fitness: highest validation fitness achieved
             - total_evaluations: total candidate evaluation attempts
             - unique_evaluations: number of distinct architectures evaluated
             - cache_hits: number of evaluations served from cache

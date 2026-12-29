@@ -5,20 +5,38 @@ Preprocessing pipeline for classification only with zero data leakage.
 
 Steps:
   1. Drop rows where the TARGET is missing (can't train without a label)
-  2. Validate target distribution and encode target
-  3. Train / Val / Test split (70 / 15 / 15) before fitting transformations
-  4. Drop columns where >60% of values are missing in train
-  5. Impute missing values (median for numeric, mode for categorical) - fit on train only
-  6. Encode categorical feature columns - fit on train only
-  7. Cap outliers using IQR - bounds fit on train only
-  8. StandardScaler on features - fit on train only
-  9. Optional SMOTE for class imbalance - fit on train only
+  2. Drop row-identifier columns (id, customerID, ...) and exact duplicate rows
+  3. Validate target distribution and encode target
+  4. Train / Val / Test split (70 / 15 / 15) before fitting transformations
+  5. TabularPreprocessor, fit on train only:
+       - drop columns where >60% of values are missing
+       - parse numeric columns stored as text (e.g. blanks in a price column)
+       - impute (median for numeric, mode for categorical / low-cardinality)
+       - one-hot encode categoricals (frequency-encode above 50 categories)
+       - cap numeric outliers using 3x IQR bounds
+       - StandardScaler
+  6. Optional SMOTE for class imbalance - train only
+
+The fitted TabularPreprocessor can be saved next to a model so that the model
+can be used on raw data later (see core/inference.py).
 """
 
+import re
+from typing import Union
+
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing   import StandardScaler, LabelEncoder
+
+MAX_ONE_HOT_CATEGORIES = 50
+NUMERIC_TEXT_THRESHOLD = 0.95   # share of non-blank values that must parse as numbers
+ID_UNIQUE_THRESHOLD    = 0.95   # share of distinct values for a column to be a row ID
+SMOTE_NEIGHBORS        = 5
+
+# "id", "row_id", "customer id", "customerID", "Unnamed: 0" - but not "paid" or "acid"
+_ID_NAME = re.compile(r"^(?:(?:.*[_\s\-.])?(?i:id|uuid|guid)|.*[a-z0-9](?:ID|Id)|Unnamed: 0)$")
 
 
 def _fit_outlier_bounds(X_train: np.ndarray) -> tuple:
@@ -28,6 +46,13 @@ def _fit_outlier_bounds(X_train: np.ndarray) -> tuple:
     IQR = Q3 - Q1
     lower = Q1 - 3 * IQR
     upper = Q3 + 3 * IQR
+
+    # When IQR is zero (e.g. constant or heavily repeated values), avoid collapsing the feature
+    zero_iqr = (IQR == 0)
+    if np.any(zero_iqr):
+        lower = np.where(zero_iqr, -np.inf, lower)
+        upper = np.where(zero_iqr, np.inf, upper)
+
     return lower, upper
 
 
@@ -38,8 +63,155 @@ def _cap_outliers(X: np.ndarray, lower: np.ndarray = None, upper: np.ndarray = N
     return np.clip(X, lower, upper)
 
 
+def find_id_columns(X: pd.DataFrame) -> list:
+    """
+    Return columns that are row identifiers: named like an ID AND almost all distinct.
+    Both conditions are required, so unique measurements and repeated codes are kept.
+    """
+    found = []
+    for col in X.columns:
+        if not _ID_NAME.match(str(col).strip()):
+            continue
+        values = X[col].dropna()
+        if len(values) and values.nunique() / len(values) >= ID_UNIQUE_THRESHOLD:
+            found.append(col)
+    return found
+
+
+def auto_smote_applies(y) -> bool:
+    """
+    Decide whether use_smote='auto' should resample.
+
+    Only binary targets with a minority share below 25% and enough real minority
+    rows to interpolate between. Multiclass targets are skipped: inflating a class
+    with a handful of rows to majority size mostly manufactures noise.
+    """
+    counts = pd.Series(y).value_counts()
+    if len(counts) != 2:
+        return False
+    return counts.min() / counts.sum() < 0.25 and counts.min() > SMOTE_NEIGHBORS
+
+
+def _is_text(series: pd.Series) -> bool:
+    return (
+        series.dtype == object
+        or isinstance(series.dtype, pd.CategoricalDtype)
+        or pd.api.types.is_string_dtype(series.dtype)
+    )
+
+
+def _clean_text(series: pd.Series) -> pd.Series:
+    """Strip whitespace and turn blank strings into missing values."""
+    text = series.astype(object).where(series.notna(), None)
+    text = text.map(lambda v: str(v).strip() if v is not None else None)
+    return text.map(lambda v: v if v else np.nan).astype(object)
+
+
+class TabularPreprocessor:
+    """Feature pipeline that is fitted on training rows and reusable on raw rows."""
+
+    def fit(self, X: pd.DataFrame) -> "TabularPreprocessor":
+        self.columns_ = []        # source columns used, in order
+        self.numeric_text_ = []   # text columns that really hold numbers
+        self.fill_ = {}
+        self.one_hot_ = {}        # column -> list of training categories
+        self.frequency_ = {}      # column -> {category: training frequency}
+        self.classes_ = None      # original target labels, set by preprocess()
+        self.report_ = {}
+
+        min_present = max(1, int(0.4 * len(X)))
+        for col in X.columns:
+            series = X[col]
+            if _is_text(series):
+                series = _clean_text(series)
+                present = series.notna().sum()
+                parsed = pd.to_numeric(series, errors='coerce')
+                if present and parsed.notna().sum() / present >= NUMERIC_TEXT_THRESHOLD:
+                    self.numeric_text_.append(col)
+                    series = parsed
+            if series.notna().sum() < min_present:
+                continue
+
+            self.columns_.append(col)
+            if _is_text(series):
+                self.fill_[col] = series.mode(dropna=True).iloc[0]
+                filled = series.fillna(self.fill_[col])
+                if filled.nunique() > MAX_ONE_HOT_CATEGORIES:
+                    self.frequency_[col] = filled.value_counts(normalize=True).to_dict()
+                else:
+                    self.one_hot_[col] = sorted(filled.unique())
+            elif series.nunique() < 20:
+                self.fill_[col] = series.mode(dropna=True).iloc[0]
+            else:
+                self.fill_[col] = series.median()
+
+        if not self.columns_:
+            raise ValueError(
+                "All feature columns have more than 60% missing values in the training set."
+            )
+
+        self.numeric_ = [
+            c for c in self.columns_ if c not in self.one_hot_ and c not in self.frequency_
+        ]
+        self.feature_names_ = []
+        for col in self.columns_:
+            if col in self.one_hot_:
+                self.feature_names_ += [f"{col}={cat}" for cat in self.one_hot_[col]]
+            else:
+                self.feature_names_.append(col)
+
+        self.bounds_ = {}
+        for col in self.numeric_:
+            values = self._numeric(X, col).reshape(-1, 1)
+            lower, upper = _fit_outlier_bounds(values)
+            self.bounds_[col] = (lower, upper)
+
+        self.scaler_ = StandardScaler().fit(self._encode(X))
+        return self
+
+    def _numeric(self, X: pd.DataFrame, col) -> np.ndarray:
+        series = X[col]
+        if col in self.numeric_text_ or _is_text(series):
+            series = pd.to_numeric(_clean_text(series), errors='coerce')
+        return series.astype(float).fillna(float(self.fill_[col])).to_numpy()
+
+    def _encode(self, X: pd.DataFrame) -> np.ndarray:
+        blocks = []
+        for col in self.columns_:
+            if col in self.bounds_:
+                values = self._numeric(X, col).reshape(-1, 1)
+                blocks.append(_cap_outliers(values, *self.bounds_[col]))
+                continue
+            text = _clean_text(X[col]).fillna(self.fill_[col])
+            if col in self.one_hot_:
+                # A category not seen in training becomes all zeros
+                blocks.append(np.column_stack(
+                    [(text == cat).to_numpy(dtype=float) for cat in self.one_hot_[col]]
+                ))
+            else:
+                freq = text.map(self.frequency_[col]).astype(float).fillna(0.0)
+                blocks.append(freq.to_numpy().reshape(-1, 1))
+        return np.hstack(blocks)
+
+    def transform(self, X: pd.DataFrame) -> np.ndarray:
+        """Transform raw rows. Extra columns (IDs, the target) are ignored."""
+        missing = [c for c in self.columns_ if c not in X.columns]
+        if missing:
+            raise ValueError(f"Input is missing feature column(s) used in training: {missing}")
+        return self.scaler_.transform(self._encode(X))
+
+    def save(self, path: str):
+        joblib.dump(self, path)
+
+    @staticmethod
+    def load(path: str) -> "TabularPreprocessor":
+        """Load a saved preprocessor. Only open files you trust: joblib can run code."""
+        return joblib.load(path)
+
+
 def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classification',
-               use_smote: bool = False, random_state: int = 42):
+               use_smote: Union[bool, str] = False, random_state: int = 42,
+               drop_duplicates: bool = True, return_preprocessor: bool = False):
     """
     Full preprocessing pipeline (classification only) with zero data leakage.
 
@@ -47,10 +219,14 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
         df:           raw input DataFrame
         target_col:   name of the column to predict
         problem_type: ignored — always treated as classification
-        use_smote:    whether to apply SMOTE oversampling
+        use_smote:    whether to apply SMOTE oversampling (True, False, or 'auto')
         random_state: random seed for splits and resampling (default: 42)
+        drop_duplicates: remove exact duplicate rows (ignoring ID columns) before splitting,
+                         so copies of one row cannot land in both train and test
+        return_preprocessor: also return the fitted TabularPreprocessor as a 9th value
     Returns:
         X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names
+        (feature_names has one entry per output column, e.g. 'color=red' for one-hot columns)
     """
     if target_col not in df.columns:
         raise ValueError(f"Target column '{target_col}' not found in dataframe.")
@@ -65,7 +241,15 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
             "Please check that your target column is correct."
         )
 
-    # 2. Encode target and validate classification classes
+    # 2. Remove row identifiers, then exact duplicate rows
+    id_columns = find_id_columns(df.drop(columns=[target_col]))
+    df = df.drop(columns=id_columns)
+    rows_before = len(df)
+    if drop_duplicates and df.shape[1] > 1:
+        df = df.drop_duplicates()
+    duplicates_removed = rows_before - len(df)
+
+    # 3. Encode target and validate classification classes
     le_target = LabelEncoder()
     y_all = le_target.fit_transform(df[target_col].astype(str))
     unique_classes, class_counts = np.unique(y_all, return_counts=True)
@@ -97,7 +281,7 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
     if X_all_df.shape[1] == 0:
         raise ValueError("Dataset has no feature columns after removing the target column.")
 
-    # 3. Train / Val / Test split (70 / 15 / 15) BEFORE fitting any transformations
+    # 4. Train / Val / Test split (70 / 15 / 15) BEFORE fitting any transformations
     # Split 1: Train (70%) vs Temp (30%) with stratification where possible
     try:
         X_train_df, X_temp_df, y_train, y_temp = train_test_split(
@@ -124,73 +308,30 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
             X_temp_df, y_temp, test_size=0.50, random_state=random_state
         )
 
-    # 4. Drop columns where more than 60% of values are missing in the training set
-    thresh = max(1, int(0.4 * len(X_train_df)))
-    keep_cols = [col for col in X_train_df.columns if X_train_df[col].notnull().sum() >= thresh]
-    if not keep_cols:
-        raise ValueError(
-            "All feature columns have more than 60% missing values in the training set."
-        )
+    # 5. Fit every feature transformation on train only
+    pre = TabularPreprocessor().fit(X_train_df)
+    pre.classes_ = list(le_target.classes_)
+    X_train = pre.transform(X_train_df)
+    X_val   = pre.transform(X_val_df)
+    X_test  = pre.transform(X_test_df)
+    feature_names = list(pre.feature_names_)
 
-    X_train_df = X_train_df[keep_cols].copy()
-    X_val_df   = X_val_df[keep_cols].copy()
-    X_test_df  = X_test_df[keep_cols].copy()
-    feature_names = list(keep_cols)
+    # 6. Optional SMOTE on training data only (supports True, False, or 'auto')
+    rows_before_smote = len(X_train)
+    should_smote = False
+    if isinstance(use_smote, str) and use_smote.lower() == 'auto':
+        should_smote = auto_smote_applies(y_train)
+    elif bool(use_smote) is True:
+        should_smote = True
 
-    # 5. Impute missing values — fit on train only, transform train, val, test
-    for col in keep_cols:
-        is_categorical = (
-            X_train_df[col].dtype in ['object', 'category']
-            or X_train_df[col].nunique() < 20
-        )
-        if is_categorical:
-            mode_vals = X_train_df[col].mode(dropna=True)
-            fill_val = mode_vals.iloc[0] if len(mode_vals) > 0 else 'missing'
-        else:
-            median_val = X_train_df[col].median()
-            fill_val = median_val if pd.notna(median_val) else 0.0
-
-        X_train_df[col] = X_train_df[col].fillna(fill_val)
-        X_val_df[col]   = X_val_df[col].fillna(fill_val)
-        X_test_df[col]  = X_test_df[col].fillna(fill_val)
-
-    # 6. Encode categorical features — fit on train only, transform train, val, test
-    cat_cols = X_train_df.select_dtypes(include=['object', 'category']).columns.tolist()
-    for col in cat_cols:
-        if X_train_df[col].nunique() > 50:
-            freq_map = X_train_df[col].value_counts(normalize=True).to_dict()
-            X_train_df[col] = X_train_df[col].map(freq_map).fillna(0.0).astype(float)
-            X_val_df[col]   = X_val_df[col].map(freq_map).fillna(0.0).astype(float)
-            X_test_df[col]  = X_test_df[col].map(freq_map).fillna(0.0).astype(float)
-        else:
-            unique_vals = X_train_df[col].astype(str).unique()
-            cat_map = {val: float(i) for i, val in enumerate(unique_vals)}
-            # Unseen categories mapped to -1.0
-            X_train_df[col] = X_train_df[col].astype(str).map(cat_map).fillna(-1.0).astype(float)
-            X_val_df[col]   = X_val_df[col].astype(str).map(cat_map).fillna(-1.0).astype(float)
-            X_test_df[col]  = X_test_df[col].astype(str).map(cat_map).fillna(-1.0).astype(float)
-
-    X_train = X_train_df.values.astype(float)
-    X_val   = X_val_df.values.astype(float)
-    X_test  = X_test_df.values.astype(float)
-
-    # 7. Cap outliers using IQR — bounds fitted on train only
-    lower_bounds, upper_bounds = _fit_outlier_bounds(X_train)
-    X_train = _cap_outliers(X_train, lower_bounds, upper_bounds)
-    X_val   = _cap_outliers(X_val, lower_bounds, upper_bounds)
-    X_test  = _cap_outliers(X_test, lower_bounds, upper_bounds)
-
-    # 8. Scale features — StandardScaler fitted on train only
-    scaler  = StandardScaler()
-    X_train = scaler.fit_transform(X_train)
-    X_val   = scaler.transform(X_val)
-    X_test  = scaler.transform(X_test)
-
-    # 9. Optional SMOTE on training data only
-    if use_smote:
+    if should_smote:
         try:
             from imblearn.over_sampling import SMOTE
-            X_train, y_train = SMOTE(random_state=random_state).fit_resample(X_train, y_train)
+            min_count = pd.Series(y_train).value_counts().min()
+            k_neighbors = min(SMOTE_NEIGHBORS, max(1, min_count - 1))
+            if min_count > 1:
+                smote = SMOTE(k_neighbors=k_neighbors, random_state=random_state)
+                X_train, y_train = smote.fit_resample(X_train, y_train)
         except ImportError:
             print("[Preprocessor] imbalanced-learn not installed. Skipping SMOTE.")
         except Exception as e:
@@ -200,4 +341,12 @@ def preprocess(df: pd.DataFrame, target_col: str, problem_type: str = 'classific
     y_val   = np.array(y_val, dtype=int)
     y_test  = np.array(y_test, dtype=int)
 
-    return X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names
+    pre.report_ = {
+        'dropped_id_columns': [str(c) for c in id_columns],
+        'duplicate_rows_removed': int(duplicates_removed),
+        'numeric_text_columns': [str(c) for c in pre.numeric_text_],
+        'smote_applied': len(X_train) > rows_before_smote,
+    }
+
+    result = (X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names)
+    return result + (pre,) if return_preprocessor else result

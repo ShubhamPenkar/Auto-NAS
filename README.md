@@ -17,6 +17,7 @@ auto_nas/
 │   ├── __init__.py
 │   ├── benchmark_runner.py        ← Fair benchmark runner (GA vs Random Search vs MLPs)
 │   ├── comparator.py              ← Classical ML baselines & evaluation
+│   ├── ensemble.py                ← Averages the best few architectures into one model
 │   ├── experiment_runner.py       ← Headless CLI experiment runner
 │   ├── fixed_baselines.py         ← Conventional predefined MLP baselines (Small, Med, Large)
 │   ├── genetic_algorithm.py       ← GA logic: search loop, selection, crossover, mutation, caching
@@ -108,6 +109,7 @@ The headless experiment runner (`core.experiment_runner`) executes the complete 
 | `--mutation-rate` | `-m` | Mutation probability per offspring | `0.25` |
 | `--epochs` | `-e` | Training epochs per candidate model during search | `20` |
 | `--final-epochs` | | Training epochs for the selected NAS model | `100` |
+| `--ensemble-size` | | How many of the best architectures to train and average (1 = single model) | `3` |
 | `--use-smote` | | Apply SMOTE oversampling (fit on train only) | `False` |
 | `--output-dir` | `-o` | Base directory for experiment outputs | `experiments` |
 | `--skip-baselines`| | Skip training classical ML baselines | `False` |
@@ -122,7 +124,8 @@ Each run folder contains:
 2. `results.json` — Machine-readable summary: run status (`COMPLETED` or `FAILED`), dataset dimensions, best architecture genome, test set accuracy, F1 score, ROC-AUC, parameter count, fitness cache statistics (`hits`, `misses`, `hit_rate`), and baseline model rankings.
 3. `generation_metrics.csv` — Epoch-by-epoch GA trajectory with columns: `generation`, `best_fitness`, `avg_fitness`, `unique_genomes`, `diversity_ratio`, `cache_hits`, `total_cache_hits`.
 4. `run.log` — Timestamped execution log detailing preprocessing, generation milestones, training curves, early stopping events, and error diagnostics.
-5. `best_model.keras` — Trained Keras weights and architecture for the winning model (strictly saved inside the run directory; does not touch root files).
+5. `best_model_preprocessor.joblib` — The fitted preprocessing for that model (imputation, encoding, scaling, class labels).
+6. `best_model.keras` — Trained Keras weights and architecture for the winning model (strictly saved inside the run directory; does not touch root files).
 
 ### Interpreting Experiment Results
 
@@ -131,8 +134,10 @@ Each run folder contains:
 - **Fair Test Evaluation**: The held-out test set is never seen during GA search; test accuracy and F1 in `results.json` represent unbiased generalization performance.
 - **Loading Saved Model**:
   ```python
-  from tensorflow import keras
-  model = keras.models.load_model("experiments/<run_id>/best_model.keras")
+  import pandas as pd
+  from core.inference import load_predictor
+  predictor = load_predictor("experiments/<run_id>/best_model.keras")
+  labels = predictor.predict(pd.read_csv("new_rows.csv"))  # raw, unprocessed rows
   ```
 
 ---
@@ -321,14 +326,14 @@ Upload CSV → Preprocess (Zero Leakage) → Initialize Population → [Evaluate
 ```
 
 1. **Upload** your CSV and select the target column.
-2. **Preprocessing** validates class distributions, performs train/val/test split prior to fitting, imputes missing values, encodes categories, clips outliers, and scales features on training data only.
+2. **Preprocessing** validates class distributions, drops row-ID columns and exact duplicate rows, performs train/val/test split prior to fitting, imputes missing values, one-hot encodes categories, clips outliers, and scales features on training data only.
 3. **Genetic Algorithm** evolves neural network architectures:
-   - Each genome is a configuration dictionary: `layers` (neuron counts), `activation` ('relu', 'tanh', 'elu', 'selu'), `dropout` (0.0 to 0.3), and `optimizer` ('adam', 'rmsprop', 'adamw').
-   - Fitness = validation accuracy evaluated on the restored early-stopping checkpoint (`monitor='val_loss'`, `restore_best_weights=True`).
+   - Each genome is a configuration dictionary: `layers` (neuron counts), `activation` ('relu', 'tanh', 'elu', 'selu'), `dropout` (0.0 to 0.3), `optimizer` ('adam', 'rmsprop', 'adamw'), `learning_rate` (0.0003 to 0.003), and `l2` (1e-5 to 1e-3).
+   - Fitness = `exp(-log-loss)` on the validation set, i.e. the typical probability given to the correct class (1.0 is perfect). It separates models that get the same number of rows right, which accuracy cannot do.
    - Elitism preserves the best individual; tournament selection picks diverse parents.
-   - Offspring generated via layer-by-layer crossover and structured mutation.
+   - Offspring generated via layer-by-layer crossover and structured mutation. Architectures that were already tried are mutated again, so the budget goes on new ones.
 4. **Final Model & Benchmarking**:
-   - Best architecture trained with early stopping and learning rate scheduling on training data.
+   - The best few architectures (3 by default) are fully trained and their predictions averaged. The average is kept only if it beats the top one on validation log-loss.
    - Evaluated alongside 8+ classical ML baselines (Random Forest, Gradient Boosting, SVM, etc.) on the held-out test set.
 
 ---

@@ -277,6 +277,7 @@ def test_successful_run_creates_all_artifacts_and_metrics(tmp_path):
         mutation_rate=0.2,
         epochs=5,
         final_epochs=10,
+        ensemble_size=1,
         output_dir=str(out_dir),
         run_baselines=True,
         run_id="mock_success_run"
@@ -302,7 +303,7 @@ def test_successful_run_creates_all_artifacts_and_metrics(tmp_path):
         return mock_model, mock_history
 
     # Mock comparator baselines to be fast
-    def mock_baselines(X_train, y_train, X_test, y_test, num_classes):
+    def mock_baselines(X_train, y_train, X_test, y_test, num_classes, **kwargs):
         return [
             {"model": "Logistic Regression", "accuracy": 0.8, "f1": 0.8, "roc_auc": 0.85, "predict_time": 0.001, "params": 4, "status": "ok"}
         ]
@@ -402,6 +403,7 @@ def test_train_val_test_isolation_during_run(tmp_path):
         top_k=1,
         epochs=1,
         final_epochs=1,
+        ensemble_size=1,
         output_dir=str(out_dir),
         skip_baselines=True,
         run_id="iso_test"
@@ -466,6 +468,7 @@ def test_lightweight_real_pipeline_integration(tmp_path):
         mutation_rate=0.1,
         epochs=1,
         final_epochs=1,
+        ensemble_size=1,
         output_dir=str(out_dir),
         skip_baselines=True,
         run_id="real_smoke_run"

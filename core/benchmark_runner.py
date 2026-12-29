@@ -49,8 +49,10 @@ from core.fixed_baselines import (
 from core.model_builder import build_final_model
 from core.comparator import (
     run_classification_baselines,
-    evaluate_nas_model_classification
+    evaluate_nas_model_classification,
+    measure_model_inference_time
 )
+from core.inference import save_model_bundle
 from utils.preprocessor import preprocess
 
 
@@ -264,13 +266,18 @@ def run_benchmark(
         # Step 3: Leakage-safe Preprocessing (Executed ONCE per seed)
         logger.info("Applying leakage-safe preprocessing (70/15/15 train/val/test split)...")
         preprocess_fn = hooks.get("preprocess_fn", preprocess)
-        X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names = preprocess_fn(
+        X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names, *extra = preprocess_fn(
             df,
             config.target_column,
             problem_type="classification",
             use_smote=config.use_smote,
-            random_state=config.seed
+            random_state=config.seed,
+            return_preprocessor=True
         )
+        # Injected test hooks may return only the eight data values
+        preprocessor = extra[0] if extra else None
+        if preprocessor is not None:
+            logger.info(f"Preprocessing report: {preprocessor.report_}")
 
         logger.info(
             f"Preprocessed split: Train={len(X_train)}, Val={len(X_val)}, "
@@ -319,7 +326,7 @@ def run_benchmark(
             )
             logger.info(f"GA Best Architecture: {genome_to_label(ga_best_genome)}")
 
-            # Train final model on train+val with early stopping
+            # Train final model with early stopping on validation split
             logger.info(f"Training final GA model up to {config.final_epochs} epochs...")
             t_ga_train_start = time.time()
             ga_final_model, ga_history = build_final_fn(
@@ -336,9 +343,8 @@ def run_benchmark(
             ga_params = int(ga_final_model.count_params()) if hasattr(ga_final_model, "count_params") else 0
 
             # Evaluate on held-out test set
-            t_ga_pred_start = time.time()
             ga_test_metrics = evaluate_nas_model_classification(ga_final_model, X_test, y_test, num_classes)
-            ga_pred_time = round(time.time() - t_ga_pred_start, 6)
+            ga_pred_time = measure_model_inference_time(ga_final_model, X_test)
 
             # Save isolated artifact
             ga_model_saved = False
@@ -346,7 +352,7 @@ def run_benchmark(
             ga_model_path = os.path.join(run_dir, ga_model_filename)
             try:
                 if hasattr(ga_final_model, "save"):
-                    ga_final_model.save(ga_model_path)
+                    save_model_bundle(ga_final_model, preprocessor, ga_model_path)
                     ga_model_saved = True
             except Exception as e:
                 logger.warning(f"Could not save GA model artifact: {e}")
@@ -439,7 +445,7 @@ def run_benchmark(
             )
             logger.info(f"Random Search Best Architecture: {genome_to_label(rs_best_genome)}")
 
-            # Train final model on train+val with early stopping
+            # Train final model with early stopping on validation split
             logger.info(f"Training final Random Search model up to {config.final_epochs} epochs...")
             t_rs_train_start = time.time()
             rs_final_model, rs_history = build_final_fn(
@@ -456,9 +462,8 @@ def run_benchmark(
             rs_params = int(rs_final_model.count_params()) if hasattr(rs_final_model, "count_params") else 0
 
             # Evaluate on held-out test set
-            t_rs_pred_start = time.time()
             rs_test_metrics = evaluate_nas_model_classification(rs_final_model, X_test, y_test, num_classes)
-            rs_pred_time = round(time.time() - t_rs_pred_start, 6)
+            rs_pred_time = measure_model_inference_time(rs_final_model, X_test)
 
             # Save isolated artifact
             rs_model_saved = False
@@ -466,7 +471,7 @@ def run_benchmark(
             rs_model_path = os.path.join(run_dir, rs_model_filename)
             try:
                 if hasattr(rs_final_model, "save"):
-                    rs_final_model.save(rs_model_path)
+                    save_model_bundle(rs_final_model, preprocessor, rs_model_path)
                     rs_model_saved = True
             except Exception as e:
                 logger.warning(f"Could not save Random Search model artifact: {e}")
@@ -549,7 +554,7 @@ def run_benchmark(
                     mlp_path = os.path.join(run_dir, mlp_filename)
                     try:
                         if hasattr(mlp_model, "save"):
-                            mlp_model.save(mlp_path)
+                            save_model_bundle(mlp_model, preprocessor, mlp_path)
                             mlp_saved = True
                     except Exception as e:
                         logger.warning(f"Could not save {mlp_key} model artifact: {e}")
@@ -563,7 +568,7 @@ def run_benchmark(
 
                     benchmark_methods_results.append(mlp_res)
                     logger.info(
-                        f"  -> {mlp_cfg['name']}: Val Acc={mlp_res['val_fitness']:.5f}, "
+                        f"  -> {mlp_cfg['name']}: Val Fitness={mlp_res['val_fitness']:.5f}, "
                         f"Test Acc={mlp_res['test_metrics']['accuracy']:.5f}, "
                         f"F1={mlp_res['test_metrics']['f1']:.5f}, "
                         f"Params={mlp_res['num_parameters']:,}, "
@@ -597,10 +602,13 @@ def run_benchmark(
             logger.info("=" * 50)
             try:
                 classical_results = run_classification_baselines(
-                    X_train, y_train, X_test, y_test, num_classes
+                    X_train, y_train, X_test, y_test, num_classes, seed=config.seed
                 )
                 for c in classical_results:
                     if c.get("status") == "ok":
+                        c_train_time = c.get("train_time")
+                        c_pred_time = c.get("predict_time")
+                        c_total_time = round((c_train_time or 0.0) + (c_pred_time or 0.0), 6) if (c_train_time is not None or c_pred_time is not None) else None
                         c_entry = {
                             "method": "Classical ML",
                             "key": c["model"].lower().replace(" ", "_").replace("(", "").replace(")", ""),
@@ -610,9 +618,9 @@ def run_benchmark(
                             "genome": None,
                             "num_parameters": c.get("params"),
                             "search_time_seconds": 0.0,
-                            "train_time_seconds": None,
-                            "inference_time_seconds": c.get("predict_time"),
-                            "total_time_seconds": c.get("predict_time"),
+                            "train_time_seconds": c_train_time,
+                            "inference_time_seconds": c_pred_time,
+                            "total_time_seconds": c_total_time,
                             "actual_epochs": None,
                             "val_fitness": None,
                             "test_metrics": {
@@ -714,13 +722,14 @@ def run_benchmark(
                 "test_rows": int(len(X_test)),
                 "num_features": int(X_train.shape[1]),
                 "num_classes": int(num_classes),
-                "feature_names": list(feature_names)
+                "feature_names": list(feature_names),
+                "preprocessing": preprocessor.report_ if preprocessor is not None else None
             },
             "fairness_protocol": {
                 "shared_split": "70/15/15 train/val/test with random_state=seed",
                 "leakage_safe": "Preprocessing fit strictly on train split; test set held out until final reporting",
                 "budget_rule": "Random search unique candidate evaluations matched to Genetic NAS unique candidate evaluations",
-                "selection_metric": "Validation accuracy on held-out validation split (never test)",
+                "selection_metric": "exp(-log-loss) on held-out validation split (never test)",
                 "compute_limitation_disclosure": (
                     "Equal unique candidate count does not imply identical wall-clock time or FLOPs. "
                     "Wider/deeper architectures naturally consume more training compute. "
