@@ -8,19 +8,22 @@ that always change something, no repeated architectures, and the final ensemble.
 import os
 import random
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pandas as pd
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tensorflow import keras
 
+from core.comparator import run_classification_baselines
 from core.ensemble import average_models, build_final_ensemble
 from core.genetic_algorithm import (FitnessCache, canonical_genome_repr, crossover, genome_to_label,
-                                    mutate, random_genome, run_ga_search)
-from core.model_builder import build_model, log_loss_score
+                                    mutate, random_genome, run_ga_search, set_seed)
+from core.experiment_runner import ExperimentConfig, run_experiment
+from core.model_builder import balanced_class_weights, build_final_model, build_model, log_loss_score
 
 
 def model_returning(probs):
@@ -143,3 +146,68 @@ def test_ensemble_survives_saving_and_loading(tmp_path, num_classes):
     assert np.allclose(model.predict(X, verbose=0), expected, atol=1e-5)
     model.save(tmp_path / "m.keras")
     assert np.allclose(keras.models.load_model(tmp_path / "m.keras").predict(X, verbose=0), expected, atol=1e-5)
+
+
+# Imbalanced data -------------------------------------------------------------
+
+def test_class_weights_only_for_imbalanced_two_class_targets():
+    weights = balanced_class_weights(np.array([0] * 90 + [1] * 10))
+    assert weights == pytest.approx({0: 100 / 180, 1: 5.0})
+    assert balanced_class_weights(np.array([0] * 60 + [1] * 40)) is None
+    assert balanced_class_weights(np.array([0] * 80 + [1] * 10 + [2] * 10)) is None
+
+
+def test_class_weights_reach_the_network_and_find_more_rare_rows():
+    rng = np.random.default_rng(0)
+    y = np.array([0] * 270 + [1] * 30)
+    X = (rng.normal(size=(300, 3)) + y[:, None] * 1.0).astype('float32')
+    genome = {'layers': [16], 'activation': 'relu', 'dropout': 0.0, 'optimizer': 'adam', 'learning_rate': 0.003}
+
+    def rare_rows_found(weights):
+        set_seed(0)
+        model, _ = build_final_model(genome, X, y, 'classification', 2, epochs=20, X_val=X, y_val=y,
+                                     class_weight=weights)
+        return int((model.predict(X, verbose=0).ravel()[y == 1] > 0.5).sum())
+
+    assert rare_rows_found(balanced_class_weights(y)) > rare_rows_found(None) + 5
+
+
+def test_baselines_get_the_same_class_weights():
+    rng = np.random.default_rng(0)
+    y = np.array([0] * 180 + [1] * 20)
+    X = rng.normal(size=(200, 3)) + y[:, None]
+    f1 = [{r['model']: r['f1'] for r in run_classification_baselines(X, y, X, y, 2, class_weight=w)}
+          for w in (None, balanced_class_weights(y))]
+    assert f1[0]['Logistic Regression'] != f1[1]['Logistic Regression']
+    assert f1[0]['KNN'] == f1[1]['KNN']      # KNN has no sample weights
+
+
+@pytest.mark.parametrize("options, expected", [({}, True), ({'class_weights': False}, False),
+                                               ({'use_smote': True}, False)])
+def test_headless_runner_uses_class_weights(tmp_path, options, expected):
+    if options.get('use_smote'):
+        pytest.importorskip("imblearn")
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame(rng.normal(size=(150, 3)), columns=list('abc'))
+    df['t'] = ['yes'] * 24 + ['no'] * 126
+    df.to_csv(tmp_path / "d.csv", index=False)
+    seen = []
+
+    def fitness(genome, *args, class_weight=None, **kwargs):
+        seen.append(class_weight)
+        return 0.5, 10, None
+
+    def final(genome, X, y, *args, class_weight=None, **kwargs):
+        seen.append(class_weight)
+        return build_model(genome, X.shape[1], 2), MagicMock(history={'loss': [1.0]})
+
+    config = ExperimentConfig(data_path=str(tmp_path / "d.csv"), target_column='t', population_size=2,
+                              generations=1, top_k=1, ensemble_size=1, run_baselines=False,
+                              output_dir=str(tmp_path / "runs"), **options)
+    with patch("core.experiment_runner.compute_fitness", side_effect=fitness), \
+         patch("core.model_builder.compute_fitness", side_effect=fitness), \
+         patch("core.experiment_runner.build_final_model", side_effect=final):
+        results = run_experiment(config)
+    assert len(seen) == 3
+    assert all((w is not None) == expected for w in seen)
+    assert (results['dataset']['class_weight'] is not None) == expected

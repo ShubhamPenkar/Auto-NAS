@@ -9,6 +9,7 @@ Run with:  streamlit run app.py
 
 import os
 import sys
+from functools import partial
 import time
 import warnings
 warnings.filterwarnings('ignore')
@@ -24,7 +25,7 @@ sys.path.append(os.path.dirname(__file__))
 from core.genetic_algorithm import (init_population, create_next_generation,
                                      genome_to_label, set_seed, FitnessCache,
                                      calculate_population_diversity, run_ga_search)
-from core.model_builder      import compute_fitness, build_final_model
+from core.model_builder      import balanced_class_weights, compute_fitness, build_final_model
 from core.comparator         import (run_classification_baselines,
                                      evaluate_nas_model_classification,
                                      measure_model_inference_time)
@@ -542,30 +543,29 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("### 🛡️ Preprocessing Options")
     smote_mode = st.selectbox(
-        "Class Balancing (SMOTE)",
-        options=["Auto (Detect Imbalance)", "Always Enabled", "Disabled"],
+        "Class Balancing",
+        options=["Auto (Class Weights)", "SMOTE", "Disabled"],
         index=0,
-        help="Synthetically balances minority classes strictly on the training partition"
+        help="Auto makes mistakes on the rarer class count more when a two-class target is imbalanced. "
+             "SMOTE adds synthetic minority rows to the training data instead."
     )
 
-    use_smote = False
-    if smote_mode.startswith("Auto"):
-        use_smote = 'auto'
+    use_smote = smote_mode == "SMOTE"
+    auto_weights = smote_mode.startswith("Auto")
+    if auto_weights:
         if df is not None and target_col and target_col in df.columns:
             vc = df[target_col].dropna().value_counts(normalize=True)
             min_pct = vc.min() * 100
             if auto_smote_applies(df[target_col].dropna()):
-                st.caption(f"⚖️ Minority class: **{min_pct:.1f}%** → Auto-SMOTE: **ACTIVE**")
+                st.caption(f"⚖️ Minority class: **{min_pct:.1f}%** → Class weights: **ACTIVE**")
             else:
-                st.caption(f"⚖️ Minority class: **{min_pct:.1f}%** → Auto-SMOTE: **OFF**")
+                st.caption(f"⚖️ Minority class: **{min_pct:.1f}%** → Class weights: **OFF**")
         else:
-            st.caption("⚖️ Auto-SMOTE triggers for two-class targets if the minority class is < 25%.")
-    elif smote_mode == "Always Enabled":
-        use_smote = True
+            st.caption("⚖️ Class weights are used for two-class targets if the minority class is < 25%.")
+    elif use_smote:
         st.caption("⚖️ SMOTE: **FORCED ON**")
     else:
-        use_smote = False
-        st.caption("⚖️ SMOTE: **DISABLED**")
+        st.caption("⚖️ Class balancing: **DISABLED**")
 
     st.markdown("---")
     run_button = st.button("🚀 LAUNCH ARCHITECTURE SEARCH", disabled=(df is None), use_container_width=True)
@@ -687,12 +687,15 @@ if run_button:
             st.error(f"Preprocessing error: {e}")
             st.stop()
 
+    # Imbalanced data: weight the classes in the search, the final training and the baselines
+    class_weight = balanced_class_weights(y_train) if auto_weights else None
+
     # Preprocessing Summary
     smote_badge = ""
-    if use_smote is True:
-        smote_badge = " | <b>SMOTE: Active (Forced)</b>"
-    elif use_smote == 'auto':
-        smote_badge = " | <b>SMOTE: Auto-applied (Imbalance resolved)</b>" if preprocessor.report_['smote_applied'] else " | <b>SMOTE: Auto-inactive</b>"
+    if use_smote:
+        smote_badge = " | <b>SMOTE: Active</b>"
+    elif class_weight:
+        smote_badge = " | <b>Class weights: Active</b>"
 
     st.markdown(f"""
     <div class="genome-card">
@@ -767,6 +770,7 @@ if run_button:
         mutation_rate=mutation_rate,
         epochs=epochs,
         fitness_cache=fitness_cache,
+        compute_fitness_fn=partial(compute_fitness, class_weight=class_weight),
         on_genome_evaluated=_on_genome_eval,
         on_generation_completed=_on_gen_done
     )
@@ -790,7 +794,8 @@ if run_button:
         nas_train_start = time.time()
         final = build_final_ensemble(
             fitness_cache.top_genomes(ensemble_size), X_train, y_train,
-            num_classes, X_val, y_val, epochs=100, build_fn=build_final_model
+            num_classes, X_val, y_val, epochs=100,
+            build_fn=partial(build_final_model, class_weight=class_weight)
         )
         final_model, final_history = final['model'], final['history']
         nas_total_train_time = round(time.time() - nas_train_start, 3)
@@ -810,7 +815,7 @@ if run_button:
 
     with st.spinner("Benchmarking classical algorithms (Random Forest, Gradient Boosting, SVM, etc.)..."):
         baseline_results = run_classification_baselines(
-            X_train, y_train, X_test, y_test, num_classes, seed=seed
+            X_train, y_train, X_test, y_test, num_classes, seed=seed, class_weight=class_weight
         )
 
     ok_baselines = [r for r in baseline_results if r['status'] == 'ok']

@@ -15,6 +15,7 @@ from sklearn.svm           import SVC
 from sklearn.neighbors     import KNeighborsClassifier
 from sklearn.tree          import DecisionTreeClassifier
 from sklearn.naive_bayes   import GaussianNB
+from sklearn.utils.validation import has_fit_parameter
 from sklearn.metrics       import accuracy_score, f1_score, roc_auc_score
 
 
@@ -71,10 +72,14 @@ def run_classification_baselines(
     X_test:  np.ndarray,
     y_test:  np.ndarray,
     num_classes: int,
-    seed: int = 42
+    seed: int = 42,
+    class_weight: dict = None
 ) -> list:
     """
     Train and evaluate all classification baselines.
+
+    class_weight is applied to every model that supports sample weights (all but KNN),
+    so they get the same class balancing as the neural networks.
 
     Returns list of result dicts:
         model, accuracy, f1, roc_auc, predict_time, train_time, params, status
@@ -85,7 +90,10 @@ def run_classification_baselines(
     for name, clf in _get_classification_models(seed=seed, num_classes=num_classes).items():
         try:
             t_train = time.time()
-            clf.fit(X_train, y_train)
+            if class_weight and has_fit_parameter(clf, 'sample_weight'):
+                clf.fit(X_train, y_train, sample_weight=np.array([class_weight[int(c)] for c in y_train]))
+            else:
+                clf.fit(X_train, y_train)
             train_time = round(time.time() - t_train, 6)
 
             y_pred  = clf.predict(X_test)
