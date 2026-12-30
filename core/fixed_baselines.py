@@ -70,7 +70,8 @@ def train_and_evaluate_fixed_mlp(
     X_test: np.ndarray,
     y_test: np.ndarray,
     num_classes: int,
-    epochs: int = 100
+    epochs: int = 100,
+    class_weight: Dict[int, float] = None
 ) -> Tuple[Dict[str, Any], keras.Model]:
     """
     Train a fixed MLP baseline using the identical early-stopping training protocol
@@ -84,6 +85,7 @@ def train_and_evaluate_fixed_mlp(
         X_test, y_test: Test split (held-out, used strictly for final test evaluation)
         num_classes: Number of classification targets
         epochs: Maximum training epochs for final training
+        class_weight: Optional class weights for the training loss
 
     Returns:
         tuple of (result_dict, trained_model)
@@ -100,7 +102,8 @@ def train_and_evaluate_fixed_mlp(
         num_classes=num_classes,
         epochs=epochs,
         X_val=X_val,
-        y_val=y_val
+        y_val=y_val,
+        class_weight=class_weight
     )
     train_time = round(time.time() - t_train_start, 4)
 

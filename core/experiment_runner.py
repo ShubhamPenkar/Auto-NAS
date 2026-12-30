@@ -279,7 +279,7 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
             f"Test={len(X_test)}, Features={X_train.shape[1]}, Classes={num_classes}"
         )
 
-        # Imbalanced two-class data: weight the classes (unless SMOTE already balanced them)
+        # Uneven classes: weight them (unless SMOTE already balanced them)
         class_weight = None
         if config.class_weights and not config.use_smote:
             class_weight = balanced_class_weights(y_train)
@@ -587,7 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-class-weights",
         action="store_true",
         default=False,
-        help="Do not weight the classes when a two-class target is imbalanced."
+        help="Do not give rarer classes more weight in training."
     )
     parser.add_argument(
         "--output-dir", "-o",

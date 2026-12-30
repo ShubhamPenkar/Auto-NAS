@@ -16,6 +16,8 @@ Improvements:
   - Learning rate and L2 strength are part of the genome
 """
 
+from functools import partial
+
 import numpy as np
 import tensorflow as tf
 from tensorflow import keras
@@ -81,15 +83,27 @@ def build_model(genome: dict, input_dim: int, num_classes: int) -> keras.Model:
 
 def balanced_class_weights(y: np.ndarray) -> dict:
     """
-    Weights that make each class count equally in the training loss, or None if the
-    classes do not need balancing (see auto_smote_applies for the rule).
+    Training-loss weights that make rarer classes count more, or None if the classes
+    are already close to balanced. Unlike SMOTE this adds no synthetic rows.
 
-    Unlike SMOTE this adds no synthetic rows.
+    Strongly imbalanced two-class targets (see auto_smote_applies) get full weights, so
+    both classes count equally. All other targets get the square root of that: full
+    weights there buy rare-class recall with a large loss of overall accuracy,
+    especially with several classes of which some have only a handful of rows.
     """
-    if not auto_smote_applies(y):
-        return None
     classes, counts = np.unique(y, return_counts=True)
-    return {int(c): float(len(y) / (len(classes) * n)) for c, n in zip(classes, counts)}
+    if counts.max() < 1.25 * counts.min():
+        return None
+    weights = len(y) / (len(classes) * counts)
+    if not auto_smote_applies(y):
+        weights = np.sqrt(weights)
+        weights *= len(y) / np.sum(weights * counts)      # average weight per row stays 1
+    return {int(c): float(w) for c, w in zip(classes, weights)}
+
+
+def weighted_fitness(class_weight: dict = None):
+    """compute_fitness with class weights, for run_ga_search and run_random_search."""
+    return partial(compute_fitness, class_weight=class_weight)
 
 
 def log_loss_score(model, X: np.ndarray, y: np.ndarray) -> float:

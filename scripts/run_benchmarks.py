@@ -24,12 +24,12 @@ if REPO_ROOT not in sys.path:
 
 from utils.preprocessor import preprocess
 from core.genetic_algorithm import run_ga_search, genome_to_label, FitnessCache, set_seed
-from core.model_builder import build_final_model
+from core.model_builder import balanced_class_weights, build_final_model, weighted_fitness
 from core.comparator import (run_classification_baselines, evaluate_nas_model_classification,
                              measure_model_inference_time)
 
 
-def run_single_experiment(data_path, target_col, pop_size, generations, epochs, top_k, mutation_rate, seed=42, use_smote='auto'):
+def run_single_experiment(data_path, target_col, pop_size, generations, epochs, top_k, mutation_rate, seed=42, use_smote=False):
     set_seed(seed)
     t_start = time.time()
     df = pd.read_csv(data_path)
@@ -40,6 +40,7 @@ def run_single_experiment(data_path, target_col, pop_size, generations, epochs, 
         df, target_col, 'classification', use_smote=use_smote, random_state=seed
     )
 
+    class_weight = None if use_smote else balanced_class_weights(y_train)
     fitness_cache = FitnessCache()
 
     ga_results = run_ga_search(
@@ -49,7 +50,8 @@ def run_single_experiment(data_path, target_col, pop_size, generations, epochs, 
         top_k=top_k,
         mutation_rate=mutation_rate,
         epochs=epochs,
-        fitness_cache=fitness_cache
+        fitness_cache=fitness_cache,
+        compute_fitness_fn=weighted_fitness(class_weight)
     )
 
     best_genome = ga_results['best_genome']
@@ -59,7 +61,7 @@ def run_single_experiment(data_path, target_col, pop_size, generations, epochs, 
         best_genome, X_train, y_train,
         'classification', num_classes,
         epochs=80,
-        X_val=X_val, y_val=y_val
+        X_val=X_val, y_val=y_val, class_weight=class_weight
     )
 
     nas_inference_time = measure_model_inference_time(final_model, X_test)
@@ -69,7 +71,7 @@ def run_single_experiment(data_path, target_col, pop_size, generations, epochs, 
 
     # Run classical baselines
     baseline_results = run_classification_baselines(
-        X_train, y_train, X_test, y_test, num_classes, seed=seed
+        X_train, y_train, X_test, y_test, num_classes, seed=seed, class_weight=class_weight
     )
     ok_baselines = [b for b in baseline_results if b.get('status') == 'ok']
     top_baseline = max(ok_baselines, key=lambda x: x.get('accuracy', 0)) if ok_baselines else {}
@@ -190,7 +192,7 @@ def main():
             top_k=3,
             mutation_rate=0.22,
             seed=42,
-            use_smote='auto'
+            use_smote=False
         )
         mres["domain"] = md["domain"]
         mres["dataset_name"] = mname

@@ -29,7 +29,7 @@ if REPO_ROOT not in sys.path:
 
 from utils.preprocessor import preprocess
 from core.genetic_algorithm import run_ga_search, genome_to_label, FitnessCache, set_seed
-from core.model_builder import build_final_model
+from core.model_builder import balanced_class_weights, build_final_model, weighted_fitness
 from core.comparator import (run_classification_baselines, evaluate_nas_model_classification,
                              measure_model_inference_time)
 
@@ -43,8 +43,9 @@ def run_dataset_benchmark(name, path, target_col, pop_size=8, generations=4, pro
     set_seed(seed)
     df = pd.read_csv(path)
     X_train, X_val, X_test, y_train, y_val, y_test, num_classes, feature_names = preprocess(
-        df, target_col, 'classification', use_smote='auto', random_state=seed
+        df, target_col, 'classification', random_state=seed
     )
+    class_weight = balanced_class_weights(y_train)
 
     print(f"Data shapes: Train={X_train.shape}, Val={X_val.shape}, Test={X_test.shape}, Classes={num_classes}")
 
@@ -52,7 +53,7 @@ def run_dataset_benchmark(name, path, target_col, pop_size=8, generations=4, pro
     print("Evaluating 8 Classical Baselines...")
     t0_base = time.time()
     baseline_results = run_classification_baselines(
-        X_train, y_train, X_test, y_test, num_classes=num_classes, seed=seed
+        X_train, y_train, X_test, y_test, num_classes=num_classes, seed=seed, class_weight=class_weight
     )
     t_base_elapsed = round(time.time() - t0_base, 2)
     print(f"Baselines completed in {t_base_elapsed}s.")
@@ -68,7 +69,8 @@ def run_dataset_benchmark(name, path, target_col, pop_size=8, generations=4, pro
         top_k=max(2, pop_size // 4),
         mutation_rate=0.20,
         epochs=proxy_epochs,
-        fitness_cache=cache
+        fitness_cache=cache,
+        compute_fitness_fn=weighted_fitness(class_weight)
     )
     best_genome = ga_results['best_genome']
     print(f"Discovered Optimal Architecture: {genome_to_label(best_genome)}")
@@ -78,7 +80,7 @@ def run_dataset_benchmark(name, path, target_col, pop_size=8, generations=4, pro
         best_genome, X_train, y_train,
         'classification', num_classes,
         epochs=final_epochs,
-        X_val=X_val, y_val=y_val
+        X_val=X_val, y_val=y_val, class_weight=class_weight
     )
 
     nas_metrics = evaluate_nas_model_classification(

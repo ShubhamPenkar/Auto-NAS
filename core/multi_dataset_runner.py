@@ -229,6 +229,7 @@ class MultiDatasetConfig:
     epochs: int = 20
     final_epochs: int = 100
     use_smote: bool = False
+    class_weights: bool = True
     output_dir: str = "benchmarks"
     include_classical: bool = True
     skip_classical: Optional[bool] = None
@@ -562,6 +563,7 @@ def run_multi_dataset_benchmark(
                 epochs=config.epochs,
                 final_epochs=config.final_epochs,
                 use_smote=config.use_smote,
+                class_weights=config.class_weights,
                 output_dir=sub_output_dir,
                 include_classical=config.include_classical,
                 skip_mlp=config.skip_mlp,
@@ -803,6 +805,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply SMOTE oversampling for class imbalance (fit strictly on train)."
     )
     parser.add_argument(
+        "--no-class-weights",
+        action="store_true",
+        default=False,
+        help="Do not give rarer classes more weight in training."
+    )
+    parser.add_argument(
         "--output-dir", "-o",
         type=str,
         default="benchmarks",
@@ -858,6 +866,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             epochs=args.epochs if args.epochs != 20 or "epochs" not in settings else int(settings["epochs"]),
             final_epochs=args.final_epochs if args.final_epochs != 100 or "final_epochs" not in settings else int(settings["final_epochs"]),
             use_smote=args.use_smote or bool(settings.get("use_smote", False)),
+            class_weights=not args.no_class_weights and bool(settings.get("class_weights", True)),
             output_dir=args.output_dir if args.output_dir != "benchmarks" or "output_dir" not in settings else str(settings["output_dir"]),
             include_classical=not args.skip_classical and not bool(settings.get("skip_classical", False)),
             skip_mlp=args.skip_mlp or bool(settings.get("skip_mlp", False)),

@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tensorflow import keras
 
+from core.benchmark_runner import BenchmarkConfig, run_benchmark
 from core.comparator import run_classification_baselines
 from core.ensemble import average_models, build_final_ensemble
 from core.genetic_algorithm import (FitnessCache, canonical_genome_repr, crossover, genome_to_label,
@@ -150,11 +151,17 @@ def test_ensemble_survives_saving_and_loading(tmp_path, num_classes):
 
 # Imbalanced data -------------------------------------------------------------
 
-def test_class_weights_only_for_imbalanced_two_class_targets():
+def test_class_weights_depend_on_how_uneven_the_classes_are():
     weights = balanced_class_weights(np.array([0] * 90 + [1] * 10))
     assert weights == pytest.approx({0: 100 / 180, 1: 5.0})
-    assert balanced_class_weights(np.array([0] * 60 + [1] * 40)) is None
-    assert balanced_class_weights(np.array([0] * 80 + [1] * 10 + [2] * 10)) is None
+    assert balanced_class_weights(np.array([0] * 52 + [1] * 48)) is None
+
+    # Milder, square-root weights for the rest; the average row weight stays 1
+    for counts in ([60, 40], [73, 27], [80, 15, 5]):
+        y = np.repeat(np.arange(len(counts)), counts)
+        weights = balanced_class_weights(y)
+        assert weights[len(counts) - 1] / weights[0] == pytest.approx((counts[0] / counts[-1]) ** 0.5)
+        assert np.mean([weights[c] for c in y]) == pytest.approx(1.0)
 
 
 def test_class_weights_reach_the_network_and_find_more_rare_rows():
@@ -211,3 +218,39 @@ def test_headless_runner_uses_class_weights(tmp_path, options, expected):
     assert len(seen) == 3
     assert all((w is not None) == expected for w in seen)
     assert (results['dataset']['class_weight'] is not None) == expected
+
+
+@pytest.mark.parametrize("class_weights", [True, False])
+def test_benchmark_gives_every_method_the_same_class_weights(tmp_path, class_weights):
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame(rng.normal(size=(150, 3)), columns=list('abc'))
+    df['t'] = ['x'] * 90 + ['y'] * 40 + ['z'] * 20
+    df.to_csv(tmp_path / "d.csv", index=False)
+    seen = {'search': [], 'final': [], 'mlp': [], 'classical': []}
+
+    def fitness(genome, *args, class_weight=None, **kwargs):
+        seen['search'].append(class_weight)
+        return rng.random(), 10, None
+
+    def final(kind):
+        def build(genome, X_train, *args, class_weight=None, **kwargs):
+            seen[kind].append(class_weight)
+            return build_model(genome, X_train.shape[1], 3), MagicMock(history={'loss': [1.0]})
+        return build
+
+    def classical(*args, class_weight=None, **kwargs):
+        seen['classical'].append(class_weight)
+        return []
+
+    config = BenchmarkConfig(data_path=str(tmp_path / "d.csv"), target_column='t', population_size=2,
+                             generations=1, top_k=1, class_weights=class_weights,
+                             output_dir=str(tmp_path / "runs"))
+    with patch("core.model_builder.compute_fitness", side_effect=fitness), \
+         patch("core.benchmark_runner.build_final_model", side_effect=final('final')), \
+         patch("core.fixed_baselines.build_final_model", side_effect=final('mlp')), \
+         patch("core.benchmark_runner.run_classification_baselines", side_effect=classical):
+        run_benchmark(config)
+    assert [len(seen[k]) for k in ('search', 'final', 'mlp', 'classical')] == [4, 2, 3, 1]
+    every = [w for calls in seen.values() for w in calls]
+    assert all(w == every[0] for w in every)
+    assert (every[0] is not None) == class_weights
