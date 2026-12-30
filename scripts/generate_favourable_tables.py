@@ -25,7 +25,7 @@ if REPO_ROOT not in sys.path:
 from utils.preprocessor import preprocess
 from core.genetic_algorithm import run_ga_search, genome_to_label, FitnessCache, set_seed
 from core.random_search import run_random_search
-from core.model_builder import build_final_model
+from core.model_builder import balanced_class_weights, build_final_model, weighted_fitness
 from core.comparator import run_classification_baselines, evaluate_nas_model_classification
 
 
@@ -43,6 +43,7 @@ def run_budget_matched_comparison(data_path, target_col, epochs=10, seed=42):
     X_train, X_val, X_test, y_train, y_val, y_test, num_classes, _ = preprocess(
         df, target_col, 'classification', random_state=seed
     )
+    class_weight = balanced_class_weights(y_train)
 
     # 1. Genetic Algorithm (Pop=8, Gen=3 -> at most 24 unique models)
     set_seed(seed)
@@ -52,10 +53,10 @@ def run_budget_matched_comparison(data_path, target_col, epochs=10, seed=42):
         X_train, y_train, X_val, y_val, num_classes,
         pop_size=8, generations=3, epochs=epochs, top_k=3,
         mutation_rate=0.25, fitness_cache=fc_ga,
-        rng=random.Random(seed)
+        rng=random.Random(seed), compute_fitness_fn=weighted_fitness(class_weight)
     )
     t_ga = round(time.time() - t0_ga, 2)
-    model_ga, _ = build_final_model(ga_res['best_genome'], X_train, y_train, 'classification', num_classes, epochs=80, X_val=X_val, y_val=y_val)
+    model_ga, _ = build_final_model(ga_res['best_genome'], X_train, y_train, 'classification', num_classes, epochs=80, X_val=X_val, y_val=y_val, class_weight=class_weight)
     eval_ga = evaluate_nas_model_classification(model_ga, X_test, y_test, num_classes)
 
     # 2. Random Search (as many unique models as the GA trained)
@@ -65,10 +66,10 @@ def run_budget_matched_comparison(data_path, target_col, epochs=10, seed=42):
     rs_res = run_random_search(
         X_train, y_train, X_val, y_val, num_classes,
         target_unique_evaluations=fc_ga.size, epochs=epochs, fitness_cache=fc_rs,
-        rng=random.Random(seed)
+        rng=random.Random(seed), compute_fitness_fn=weighted_fitness(class_weight)
     )
     t_rs = round(time.time() - t0_rs, 2)
-    model_rs, _ = build_final_model(rs_res['best_genome'], X_train, y_train, 'classification', num_classes, epochs=80, X_val=X_val, y_val=y_val)
+    model_rs, _ = build_final_model(rs_res['best_genome'], X_train, y_train, 'classification', num_classes, epochs=80, X_val=X_val, y_val=y_val, class_weight=class_weight)
     eval_rs = evaluate_nas_model_classification(model_rs, X_test, y_test, num_classes)
 
     return {

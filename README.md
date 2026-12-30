@@ -111,7 +111,7 @@ The headless experiment runner (`core.experiment_runner`) executes the complete 
 | `--final-epochs` | | Training epochs for the selected NAS model | `100` |
 | `--ensemble-size` | | How many of the best architectures to train and average (1 = single model) | `3` |
 | `--use-smote` | | Apply SMOTE oversampling (fit on train only) | `False` |
-| `--no-class-weights` | | Turn off class weighting for imbalanced two-class targets | `False` |
+| `--no-class-weights` | | Do not give rarer classes more weight in training | `False` |
 | `--output-dir` | `-o` | Base directory for experiment outputs | `experiments` |
 | `--skip-baselines`| | Skip training classical ML baselines | `False` |
 | `--run-id` | | Custom prefix for unique run folder | *Auto timestamp* |
@@ -184,6 +184,7 @@ python -m core.benchmark_runner --data sample_dataset.csv --target promoted [OPT
 | `--epochs` | `-e` | Training epochs per candidate during search | `20` |
 | `--final-epochs` | | Maximum training epochs for final model evaluation | `100` |
 | `--use-smote` | | Apply SMOTE oversampling (fit strictly on train) | `False` |
+| `--no-class-weights` | | Do not give rarer classes more weight in training | `False` |
 | `--output-dir` | `-o` | Base directory for benchmark outputs | `benchmarks` |
 | `--skip-mlp` | | Skip predefined fixed MLP baselines | `False` |
 | `--skip-classical` | | Skip scikit-learn classical ML baselines | `False` |
@@ -279,6 +280,7 @@ python -m core.multi_dataset_runner --manifest benchmark_manifest.json [OPTIONS]
 | `--epochs` | `-e` | Training epochs per candidate during search | `20` |
 | `--final-epochs` | | Maximum training epochs for final model evaluation | `100` |
 | `--use-smote` | | Apply SMOTE oversampling (fit strictly on train) | `False` |
+| `--no-class-weights` | | Do not give rarer classes more weight in training | `False` |
 | `--output-dir` | `-o` | Base directory to save multi-dataset benchmark runs | `benchmarks` |
 | `--skip-mlp` | | Skip predefined fixed MLP baselines | `False` |
 | `--skip-classical` | | Skip scikit-learn classical ML baselines | `False` |
@@ -333,7 +335,7 @@ Upload CSV → Preprocess (Zero Leakage) → Initialize Population → [Evaluate
    - Fitness = `exp(-log-loss)` on the validation set, i.e. the typical probability given to the correct class (1.0 is perfect). It separates models that get the same number of rows right, which accuracy cannot do.
    - Elitism preserves the best individual; tournament selection picks diverse parents.
    - Offspring generated via layer-by-layer crossover and structured mutation. Architectures that were already tried are mutated again, so the budget goes on new ones.
-   - For two-class targets where the rarer class is under 25%, its rows count more in the training loss (class weights). SMOTE is available as an alternative.
+   - When classes are uneven, rows of rarer classes count more in the training loss (class weights): fully for two-class targets where the rarer class is under 25%, and more mildly for everything else, to protect overall accuracy. SMOTE is available as an alternative.
 4. **Final Model & Benchmarking**:
    - The best few architectures (3 by default) are fully trained and their predictions averaged. The average is kept only if it beats the top one on validation log-loss.
    - Evaluated alongside 8+ classical ML baselines (Random Forest, Gradient Boosting, SVM, etc.) on the held-out test set.

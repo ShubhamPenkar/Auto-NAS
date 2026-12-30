@@ -31,7 +31,7 @@ from core.comparator         import (run_classification_baselines,
                                      measure_model_inference_time)
 from core.ensemble           import build_final_ensemble
 from core.inference          import save_model_bundle
-from utils.preprocessor      import preprocess, auto_smote_applies
+from utils.preprocessor      import preprocess
 from utils.plotter           import (plot_fitness_over_generations, plot_architecture,
                                      plot_comparison_classification,
                                      plot_training_curve, plot_rank_table)
@@ -546,7 +546,7 @@ with st.sidebar:
         "Class Balancing",
         options=["Auto (Class Weights)", "SMOTE", "Disabled"],
         index=0,
-        help="Auto makes mistakes on the rarer class count more when a two-class target is imbalanced. "
+        help="Auto makes mistakes on rarer classes count more, in proportion to how uneven the classes are. "
              "SMOTE adds synthetic minority rows to the training data instead."
     )
 
@@ -556,12 +556,12 @@ with st.sidebar:
         if df is not None and target_col and target_col in df.columns:
             vc = df[target_col].dropna().value_counts(normalize=True)
             min_pct = vc.min() * 100
-            if auto_smote_applies(df[target_col].dropna()):
-                st.caption(f"⚖️ Minority class: **{min_pct:.1f}%** → Class weights: **ACTIVE**")
+            if balanced_class_weights(pd.factorize(df[target_col].dropna())[0]):
+                st.caption(f"⚖️ Rarest class: **{min_pct:.1f}%** → Class weights: **ACTIVE**")
             else:
-                st.caption(f"⚖️ Minority class: **{min_pct:.1f}%** → Class weights: **OFF**")
+                st.caption(f"⚖️ Rarest class: **{min_pct:.1f}%** → Class weights: **OFF**")
         else:
-            st.caption("⚖️ Class weights are used for two-class targets if the minority class is < 25%.")
+            st.caption("⚖️ Class weights are used when some classes are rarer than others.")
     elif use_smote:
         st.caption("⚖️ SMOTE: **FORCED ON**")
     else:

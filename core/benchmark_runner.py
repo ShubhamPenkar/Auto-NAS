@@ -21,6 +21,7 @@ Guarantees:
 import argparse
 import csv
 from dataclasses import dataclass, asdict
+from functools import partial
 from datetime import datetime
 import json
 import logging
@@ -46,7 +47,7 @@ from core.fixed_baselines import (
     get_fixed_mlp_configs,
     train_and_evaluate_fixed_mlp
 )
-from core.model_builder import build_final_model
+from core.model_builder import balanced_class_weights, build_final_model, weighted_fitness
 from core.comparator import (
     run_classification_baselines,
     evaluate_nas_model_classification,
@@ -86,6 +87,7 @@ class BenchmarkConfig:
     epochs: int = 20
     final_epochs: int = 100
     use_smote: bool = False
+    class_weights: bool = True
     output_dir: str = "benchmarks"
     include_classical: bool = True
     skip_classical: Optional[bool] = None
@@ -286,6 +288,18 @@ def run_benchmark(
 
         build_final_fn = hooks.get("build_final_model_fn", build_final_model)
         compute_fitness_fn = hooks.get("compute_fitness_fn", None)
+
+        # Uneven classes: every method below trains with the same class weights
+        # (unless SMOTE already balanced the data). Injected test hooks are left alone.
+        class_weight = None
+        if config.class_weights and not config.use_smote:
+            class_weight = balanced_class_weights(y_train)
+        logger.info(f"Class weights: {class_weight or 'not used'}")
+        weight_kwargs = {"class_weight": class_weight} if class_weight else {}
+        if class_weight and "build_final_model_fn" not in hooks:
+            build_final_fn = partial(build_final_model, **weight_kwargs)
+        if class_weight and compute_fitness_fn is None:
+            compute_fitness_fn = weighted_fitness(class_weight)
 
         # ─────────────────────────────────────────────────────────────────────
         # Method A: Genetic NAS
@@ -545,7 +559,8 @@ def run_benchmark(
                         X_test=X_test,
                         y_test=y_test,
                         num_classes=num_classes,
-                        epochs=config.final_epochs
+                        epochs=config.final_epochs,
+                        **weight_kwargs
                     )
 
                     # Save isolated artifact
@@ -602,7 +617,7 @@ def run_benchmark(
             logger.info("=" * 50)
             try:
                 classical_results = run_classification_baselines(
-                    X_train, y_train, X_test, y_test, num_classes, seed=config.seed
+                    X_train, y_train, X_test, y_test, num_classes, seed=config.seed, **weight_kwargs
                 )
                 for c in classical_results:
                     if c.get("status") == "ok":
@@ -723,7 +738,8 @@ def run_benchmark(
                 "num_features": int(X_train.shape[1]),
                 "num_classes": int(num_classes),
                 "feature_names": list(feature_names),
-                "preprocessing": preprocessor.report_ if preprocessor is not None else None
+                "preprocessing": preprocessor.report_ if preprocessor is not None else None,
+                "class_weight": class_weight
             },
             "fairness_protocol": {
                 "shared_split": "70/15/15 train/val/test with random_state=seed",
@@ -862,6 +878,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply SMOTE oversampling for class imbalance (fit strictly on train)."
     )
     parser.add_argument(
+        "--no-class-weights",
+        action="store_true",
+        default=False,
+        help="Do not give rarer classes more weight in training."
+    )
+    parser.add_argument(
         "--output-dir", "-o",
         type=str,
         default="benchmarks",
@@ -906,6 +928,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             epochs=args.epochs,
             final_epochs=args.final_epochs,
             use_smote=args.use_smote,
+            class_weights=not args.no_class_weights,
             output_dir=args.output_dir,
             include_classical=not args.skip_classical,
             skip_mlp=args.skip_mlp,
