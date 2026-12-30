@@ -12,6 +12,7 @@ Usage:
 import argparse
 import csv
 from dataclasses import dataclass, asdict
+from functools import partial
 from datetime import datetime
 import json
 import logging
@@ -32,7 +33,7 @@ from core.genetic_algorithm import (
     run_ga_search,
     genome_to_label
 )
-from core.model_builder import build_final_model
+from core.model_builder import balanced_class_weights, build_final_model, compute_fitness
 from core.comparator import (
     run_classification_baselines,
     evaluate_nas_model_classification,
@@ -74,6 +75,7 @@ class ExperimentConfig:
     final_epochs: int = 100
     ensemble_size: int = 3
     use_smote: bool = False
+    class_weights: bool = True
     output_dir: str = "experiments"
     run_baselines: bool = True
     skip_baselines: Optional[bool] = None
@@ -277,6 +279,17 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
             f"Test={len(X_test)}, Features={X_train.shape[1]}, Classes={num_classes}"
         )
 
+        # Imbalanced two-class data: weight the classes (unless SMOTE already balanced them)
+        class_weight = None
+        if config.class_weights and not config.use_smote:
+            class_weight = balanced_class_weights(y_train)
+        logger.info(f"Class weights: {class_weight or 'not used'}")
+        fitness_fn, build_fn, baseline_kwargs = None, build_final_model, {}
+        if class_weight:
+            fitness_fn = partial(compute_fitness, class_weight=class_weight)
+            build_fn = partial(build_final_model, class_weight=class_weight)
+            baseline_kwargs = {"class_weight": class_weight}
+
         # Step 4: GA Evolution Search
         logger.info("Starting Genetic Algorithm architecture search...")
         fitness_cache = FitnessCache()
@@ -305,6 +318,7 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
             mutation_rate=config.mutation_rate,
             epochs=config.epochs,
             fitness_cache=fitness_cache,
+            compute_fitness_fn=fitness_fn,
             on_genome_evaluated=_log_genome_eval,
             on_generation_completed=_log_gen_done
         )
@@ -337,7 +351,7 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
             fitness_cache.top_genomes(config.ensemble_size),
             X_train, y_train, num_classes, X_val, y_val,
             epochs=config.final_epochs,
-            build_fn=build_final_model
+            build_fn=build_fn
         )
         final_model, final_history = final["model"], final["history"]
         logger.info(f"Final model averages {len(final['genomes'])} network(s).")
@@ -375,7 +389,7 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
             logger.info("Running classical ML baseline comparisons...")
             try:
                 baseline_results = run_classification_baselines(
-                    X_train, y_train, X_test, y_test, num_classes, seed=config.seed
+                    X_train, y_train, X_test, y_test, num_classes, seed=config.seed, **baseline_kwargs
                 )
             except TypeError as te:
                 if "unexpected keyword argument 'seed'" in str(te):
@@ -422,7 +436,8 @@ def run_experiment(config: ExperimentConfig, callbacks: Optional[Dict[str, Any]]
                 "num_features": int(X_train.shape[1]),
                 "num_classes": int(num_classes),
                 "feature_names": list(feature_names),
-                "preprocessing": preprocessor.report_
+                "preprocessing": preprocessor.report_,
+                "class_weight": class_weight
             },
             "search": {
                 "generations": config.generations,
@@ -569,6 +584,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Apply SMOTE oversampling for class imbalance (fit strictly on train)."
     )
     parser.add_argument(
+        "--no-class-weights",
+        action="store_true",
+        default=False,
+        help="Do not weight the classes when a two-class target is imbalanced."
+    )
+    parser.add_argument(
         "--output-dir", "-o",
         type=str,
         default="experiments",
@@ -608,6 +629,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             final_epochs=args.final_epochs,
             ensemble_size=args.ensemble_size,
             use_smote=args.use_smote,
+            class_weights=not args.no_class_weights,
             output_dir=args.output_dir,
             run_baselines=not args.skip_baselines,
             run_id=args.run_id

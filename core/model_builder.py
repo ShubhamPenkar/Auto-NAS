@@ -22,6 +22,8 @@ from tensorflow import keras
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 from tensorflow.keras import regularizers
 
+from utils.preprocessor import auto_smote_applies
+
 
 def _get_optimizer(genome: dict):
     """Return the Keras optimizer specified by the genome."""
@@ -77,6 +79,19 @@ def build_model(genome: dict, input_dim: int, num_classes: int) -> keras.Model:
     return model
 
 
+def balanced_class_weights(y: np.ndarray) -> dict:
+    """
+    Weights that make each class count equally in the training loss, or None if the
+    classes do not need balancing (see auto_smote_applies for the rule).
+
+    Unlike SMOTE this adds no synthetic rows.
+    """
+    if not auto_smote_applies(y):
+        return None
+    classes, counts = np.unique(y, return_counts=True)
+    return {int(c): float(len(y) / (len(classes) * n)) for c, n in zip(classes, counts)}
+
+
 def log_loss_score(model, X: np.ndarray, y: np.ndarray) -> float:
     """
     exp(-log-loss) of the model's predictions: 1.0 is perfect, higher is better.
@@ -103,7 +118,8 @@ def compute_fitness(
     problem_type: str,          # kept for API compatibility, always classification
     num_classes:  int   = None,
     epochs:       int   = 20,
-    complexity_penalty: float = 0.0   # kept for API compatibility, not used
+    complexity_penalty: float = 0.0,  # kept for API compatibility, not used
+    class_weight: dict = None         # e.g. from balanced_class_weights
 ) -> tuple:
     """
     Train a model from a genome and return its fitness (see log_loss_score).
@@ -136,6 +152,7 @@ def compute_fitness(
         epochs=epochs,
         batch_size=effective_batch_size,
         verbose=0,
+        class_weight=class_weight,
         callbacks=[early_stop]
     )
 
@@ -158,7 +175,8 @@ def build_final_model(
     num_classes:  int = None,
     epochs:       int = 100,
     X_val:        np.ndarray = None,
-    y_val:        np.ndarray = None
+    y_val:        np.ndarray = None,
+    class_weight: dict = None         # e.g. from balanced_class_weights
 ) -> tuple:
     """
     Build and fully train the best model with early stopping + LR scheduling.
@@ -201,6 +219,7 @@ def build_final_model(
         epochs=epochs,
         batch_size=effective_batch_size,
         verbose=0,
+        class_weight=class_weight,
         callbacks=[early_stop, lr_scheduler],
         **validation_kwargs
     )
